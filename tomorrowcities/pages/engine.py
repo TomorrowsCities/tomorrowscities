@@ -1,4 +1,5 @@
 import solara
+from solara.alias import rv
 from solara.lab.components.confirmation_dialog import ConfirmationDialog
 import time
 import random
@@ -17,11 +18,17 @@ from rasterio.warp import calculate_default_transform, reproject, Resampling
 import io
 from shapely.geometry import Point, Polygon
 import xml
+import xml.etree.ElementTree as ET
 import logging, sys
+import re
+import textwrap
+from functools import lru_cache
+from html import escape
 #logging.basicConfig(stream=sys.stderr, level=logging.INFO)
 import pickle
 import datetime
-from . import storage, user, session_storage, store_in_session_storage, read_from_session_storage, config
+from solara.hooks.dataframe import cross_filter_context
+from . import storage, user, session_storage, store_in_session_storage, read_from_session_storage, config, ClientResizeTrigger, MetricGauge, ClientLeafletInitialOrderFix
 # from .settings import landslide_max_trials
 # from .settings import threshold_flood_ds2, threshold_flood_ds3, threshold_flood_ds4, threshold_flood_distance, threshold_road_water_height, threshold_culvert_water_height
 
@@ -35,20 +42,161 @@ threshold_road_water_height = solara.reactive(0.3)
 threshold_culvert_water_height = solara.reactive(1.5)
 from ..backend.engine import compute, compute_power_infra, compute_road_infra, generate_exposure, \
     create_tally, generate_metrics
+from ..backend.flood_casualty import (
+    FLOOD_CASUALTY_MODEL, FloodCasualtySettings, flood_casualty_metadata,
+)
+from ..backend.analysis_state import reset_analysis_outputs
+FLOOD_CASUALTY_STATE_KEYS = ['flood_casualty_model', 'flood_casualty_result_metadata'] + [
+    'flood_casualty_' + key for key in FloodCasualtySettings.__dataclass_fields__
+]
 from ..backend.utils import building_preprocess, identity_preprocess, ParameterFile, read_gem_xml, read_gem_xml_fragility, read_gem_xml_vulnerability, getText
 from .utilities import S3FileBrowser, extension_list, extension_list_w_dots, PowerFragilityDisplayer, FragilityFunctionDisplayer, \
                         convert_data_for_filter_view, lbl_2_str
-from ..components.file_drop import FileDropMultiple
+from ..components.file_drop import FileDrop, FileDropMultiple
+from ..components.map_layer_cache import MapLayerCache
+from ..components.intensity_layer import create_intensity_layer
+from ..components.basemap_selector import BasemapSelector, DEFAULT_BASEMAP, create_basemap_layer
+from ..components.notification_center import (
+    NotificationCenter,
+    clear_notifications,
+    log_error as notify_error,
+    log_info as notify_info,
+    log_success as notify_success,
+    log_warning as notify_warning,
+)
 from .docs import data_import_help
 import ipywidgets
 from solara.lab import task
 import tempfile
+import threading
+import time
+from ..backend.uploads import staged_upload, staged_cloud_upload, read_upload
+from ..backend.cloud_files import cloud_import_sources, validate_cloud_drop_paths
+from ..backend.exposure_generator import (
+    fetch_osm_constraints,
+    merge_constraints,
+    process_data as process_generated_exposure,
+    read_excel_bytes,
+    read_geospatial_bytes,
+    read_multiple_geospatial_bytes,
+)
+from ..backend.exposure_generator.logging_utils import clear_log_buffer, set_log_sink
+from ..backend.exposure_generator.basic_mode import (
+    BASIC_MODE_CONFIG,
+    INCOME_OPTIONS,
+    URBAN_ATLAS_CLASSES,
+    create_basic_mapping_table,
+    normalize_basic_mapping_table,
+    prepare_basic_landuse,
+)
+
+EXPOSURE_DATA_ASSET_DIR = Path(__file__).resolve().parents[1] / "assets" / "data"
+BASIC_SYMBOLOGY_SLD_PATH = Path(__file__).resolve().parents[1] / "assets" / "symbology" / "Urban_Atlas_2018_Legend.sld"
+BASIC_LUF_PLACEHOLDER = "Select appropriate class..."
+BASIC_INCOME_PLACEHOLDER = "Select average income..."
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def get_sld_color_map():
+    if not BASIC_SYMBOLOGY_SLD_PATH.exists():
+        return {}
+
+    try:
+        tree = ET.parse(BASIC_SYMBOLOGY_SLD_PATH)
+        root = tree.getroot()
+        ns = {
+            "sld": "http://www.opengis.net/sld",
+            "se": "http://www.opengis.net/se",
+            "ogc": "http://www.opengis.net/ogc",
+        }
+        color_map = {}
+        for rule in root.findall(".//se:Rule", ns):
+            title_elem = rule.find(".//se:Title", ns)
+            fill_elem = rule.find('.//se:Fill/se:SvgParameter[@name="fill"]', ns)
+            if title_elem is None or fill_elem is None or not title_elem.text or not fill_elem.text:
+                continue
+            title = title_elem.text
+            class_name = title.split(":", 1)[1].strip() if ":" in title else title.strip()
+            norm_name = re.sub(r"[^a-z0-9]", "", class_name.lower())
+            color_map[norm_name] = fill_elem.text
+        return color_map
+    except Exception:
+        return {}
+
+
+SLD_COLOR_MAP = get_sld_color_map()
+
+
+def landuse_style(fill_color: str):
+    return {"color": "#666666", "fillColor": fill_color, "weight": 1, "fillOpacity": 1}
+
+
+def format_file_size(num_bytes: int) -> str:
+    for unit in ["B", "KB", "MB", "GB"]:
+        if num_bytes < 1024 or unit == "GB":
+            return f"{num_bytes:.1f} {unit}" if unit != "B" else f"{num_bytes} {unit}"
+        num_bytes /= 1024
+    return f"{num_bytes:.1f} GB"
+
+
+def JustifiedMarkdown(text: str):
+    formatted = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", text)
+    solara.Markdown(f"<div style='text-align: justify'>{formatted}</div>")
+
+
+def get_basic_catalogue_path(country: str) -> Path:
+    configured_path = Path(BASIC_MODE_CONFIG[country]["file"])
+    return configured_path if configured_path.is_absolute() else PROJECT_ROOT / configured_path
+
+
+def get_density_cap_table() -> pd.DataFrame:
+    table = {"Country": list(BASIC_MODE_CONFIG.keys())}
+    class_labels = [
+        "Continuous",
+        "Dense",
+        "Medium",
+        "Low",
+        "Very Low",
+    ]
+    for idx, label in enumerate(class_labels):
+        table[label] = [BASIC_MODE_CONFIG[country]["density_caps"][idx] for country in BASIC_MODE_CONFIG.keys()]
+    return pd.DataFrame(table)
+
+
+@lru_cache(maxsize=None)
+def get_basic_catalogue_preview(country: str):
+    catalogue_path = get_basic_catalogue_path(country)
+    workbook = pd.ExcelFile(catalogue_path)
+    sheet_names = workbook.sheet_names
+    preview_sheet = sheet_names[0] if sheet_names else None
+    preview_df = workbook.parse(preview_sheet).head(6).fillna("") if preview_sheet else pd.DataFrame()
+    return {
+        "path": catalogue_path,
+        "sheet_names": sheet_names,
+        "preview_sheet": preview_sheet,
+        "preview_df": preview_df,
+        "size_label": format_file_size(catalogue_path.stat().st_size),
+    }
 
 tally_counter = solara.reactive(0)
 tally_filter = solara.reactive(None)
 building_filter = solara.reactive(None)
 landuse_filter = solara.reactive(None)
+selected_tab = solara.reactive(None)
+MAP_INFO_TAB_INDEX = 2
+scenario_name = solara.reactive("")
+is_public = solara.reactive(True)
+save_status = solara.reactive("")
 center_default = (41.01,28.98)
+
+MAP_PANES = {
+    # Show enabled intensity above data layers; Leaflet popups remain above it.
+    "intensityPane": {"zIndex": 680, "pointerEvents": "auto"},
+    "landusePane": {"zIndex": 410, "pointerEvents": "auto"},
+    "buildingPane": {"zIndex": 450, "pointerEvents": "auto"},
+    "infrastructurePane": {"zIndex": 650, "pointerEvents": "auto"},
+    "infrastructureNodePane": {"zIndex": 660, "pointerEvents": "auto"},
+}
 population_displacement_consensus = solara.reactive(2)
 def create_new_app_state():
     return solara.reactive({
@@ -68,6 +216,11 @@ def create_new_app_state():
     'threshold_increase_road_water_height': solara.reactive(0.2),
     'damage_curve_suppress_factor': solara.reactive(0.9),
     'flood_depth_reduction': solara.reactive(0.2),
+    'flood_casualty_model': solara.reactive(FLOOD_CASUALTY_MODEL),
+    'flood_casualty_result_metadata': solara.reactive(None),
+    '_data_import_busy': solara.reactive(False),
+    **{'flood_casualty_' + key: solara.reactive(value)
+       for key, value in vars(FloodCasualtySettings()).items()},
     'dialog_message_to_be_shown': solara.reactive(None),
     'seed': solara.reactive(42),
     'version': '1.0',
@@ -91,6 +244,16 @@ def create_new_app_state():
             'filter_cols': ['luf'],
             'attributes_required': [set(['geometry', 'zoneid', 'luf', 'population', 'densitycap', 'avgincome'])],
             'attributes': [set(['geometry', 'zoneid', 'luf', 'population', 'densitycap', 'floorarat', 'setback', 'avgincome'])]},
+        'constraint': {
+            'render_order': 25,
+            'map_info_tooltip': 'Number of exclusion/alignment features',
+            'data': solara.reactive(None),
+            'df': solara.reactive(None),
+            'pre_processing': identity_preprocess,
+            'extra_cols': {},
+            'filter_cols': [],
+            'attributes_required': [set(['geometry'])],
+            'attributes': [set(['geometry'])]},
         'building': {
             'render_order': 50,
             'map_info_tooltip': 'Number of buildings',
@@ -294,7 +457,7 @@ def create_new_app_state():
         "metric5": {"desc": "Number of households displaced", "value": 0, "max_value": 100},
         "metric6": {"desc": "Number of homeless individuals", "value": 0, "max_value": 100},
         "metric7": {"desc": "Population displacement", "value": 0, "max_value":100},
-        "metric8": {"desc": "Number of casualties", "value": 0, "max_value":100},}})
+        "metric8": {"desc": "Casualties", "value": 0, "max_value":100},}})
 
 layers = create_new_app_state()
 
@@ -310,6 +473,161 @@ metric_icon8 = 'tomorrowcities/content/icons/metric8.png'
 ds_to_color = {0: '#2c7bb6', 1: '#abd9e9', 2:'#ffffbf', 3:'#fdae61', 4: '#d7191c'}
 # approximate color names when hex codes can't be used
 ds_to_color_approx = {0: 'darkblue', 1: 'lightblue', 2:'beige', 3:'orange', 4: 'red'}
+DS_METRIC_LABELS = {
+    0: "DS0 No Damage",
+    1: "DS1 Slight",
+    2: "DS2 Moderate",
+    3: "DS3 Extensive",
+    4: "DS4 Complete",
+}
+
+
+def build_building_damage_state_chart_options(ds_counts, title="Building Damage State Distribution"):
+    categories = [f"DS{ds}" for ds in range(5)]
+    series_data = [
+        {
+            "value": int(ds_counts.get(ds, 0)),
+            "itemStyle": {"color": ds_to_color[ds], "borderRadius": [6, 6, 0, 0]},
+        }
+        for ds in range(5)
+    ]
+    return {
+        "backgroundColor": "transparent",
+        "toolbox": {
+            "feature": {
+                "saveAsImage": {
+                    "title": "Save as PNG",
+                    "pixelRatio": 2,
+                }
+            }
+        },
+        "title": [{
+            "text": title,
+            "left": "center",
+            "textStyle": {
+                "fontSize": 16,
+                "fontWeight": 700,
+                "color": "#1f2933",
+            },
+        }],
+        "tooltip": {
+            "trigger": "axis",
+            "axisPointer": {
+                "type": "shadow",
+            },
+        },
+        "grid": {
+            "top": 80,
+            "left": 32,
+            "right": 24,
+            "bottom": 40,
+            "containLabel": True,
+        },
+        "xAxis": {
+            "type": "category",
+            "data": categories,
+            "axisLabel": {
+                "interval": 0,
+                "fontSize": 10,
+                "color": "#3e4c59",
+            },
+            "axisLine": {
+                "lineStyle": {
+                    "color": "#9fb3c8",
+                }
+            },
+            "axisTick": {
+                "alignWithLabel": True,
+            },
+        },
+        "yAxis": {
+            "type": "value",
+            "name": "Count",
+            "nameLocation": "middle",
+            "nameGap": 42,
+            "nameTextStyle": {
+                "fontSize": 11,
+                "fontWeight": 600,
+                "color": "#3e4c59",
+            },
+            "axisLabel": {
+                "fontSize": 10,
+                "color": "#52606d",
+            },
+            "axisLine": {
+                "show": False,
+            },
+            "axisTick": {
+                "show": False,
+            },
+            "splitLine": {
+                "lineStyle": {
+                    "color": "rgba(15, 23, 42, 0.08)",
+                }
+            },
+        },
+        "series": [
+            {
+                "type": "bar",
+                "data": series_data,
+                "barMaxWidth": 42,
+                "label": {
+                    "show": True,
+                    "position": "top",
+                    "color": "#1f2933",
+                    "fontSize": 10,
+                    "formatter": "{c}",
+                },
+            }
+        ],
+        "media": [
+            {
+                "query": {"maxWidth": 640},
+                "option": {
+                    "grid": {
+                        "top": 72,
+                        "left": 18,
+                        "right": 18,
+                        "bottom": 32,
+                        "containLabel": True,
+                    },
+                    "series": [
+                        {
+                            "barMaxWidth": 26,
+                            "label": {
+                                "fontSize": 9,
+                            },
+                        }
+                    ],
+                },
+            }
+        ],
+    }
+
+
+def get_visible_building_damage_state_counts(layers_state, bounds_value, building_cross_filter=None):
+    counts = {ds: 0 for ds in range(5)}
+    building_data = layers_state.value['layers']['building']['data'].value
+    if not isinstance(building_data, gpd.GeoDataFrame) or 'ds' not in building_data.columns:
+        return counts, 0, False
+
+    visible_buildings = building_data
+    if bounds_value is not None:
+        try:
+            ((ymin, xmin), (ymax, xmax)) = bounds_value
+            visible_buildings = visible_buildings.cx[xmin:xmax, ymin:ymax]
+        except Exception:
+            pass
+
+    filter_value = building_cross_filter.value if hasattr(building_cross_filter, "value") else building_cross_filter
+    if filter_value is not None:
+        visible_buildings = visible_buildings[filter_value]
+
+    total_visible = len(visible_buildings)
+    ds_series = pd.to_numeric(visible_buildings['ds'], errors='coerce').dropna().astype(int)
+    ds_series = ds_series[ds_series.isin(range(5))]
+    counts.update({int(ds): int(count) for ds, count in ds_series.value_counts().to_dict().items()})
+    return counts, total_visible, True
 def show_dialog_message(topic):
     layers.value['dialog_message_to_be_shown'].value = topic
 
@@ -332,6 +650,8 @@ def clone_app_state(dictionary):
     while stack:
         path, current_dict = stack.pop()
         for key, value in current_dict.items():
+            if str(key).startswith('_'):
+                continue
             if isinstance(value, dict):
                 stack.append((path + (key,), value))
             else:
@@ -350,11 +670,25 @@ def load_from_state(source_dict):
     while stack:
         path, current_dict = stack.pop()
         for key, value in current_dict.items():
+            if str(key).startswith('_'):
+                continue
             if isinstance(value, dict):
                 stack.append((path + (key,), value))
             else:
                 keys = list(path + (key,))
-                src_value = get_nested_value(source_dict, keys)
+                try:
+                    src_value = get_nested_value(source_dict, keys)
+                except KeyError:
+                    if len(keys) == 1 and key in FLOOD_CASUALTY_STATE_KEYS:
+                        # Saved scenarios from before this revision keep their old model.
+                        if key == 'flood_casualty_model':
+                            layers.value[key].set('legacy-depth')
+                        elif key == 'flood_casualty_result_metadata':
+                            layers.value[key].set({'model': 'legacy-depth', 'status': 'Uncalibrated legacy result'})
+                        else:
+                            layers.value[key].set(getattr(FloodCasualtySettings(), key.removeprefix('flood_casualty_')))
+                        continue
+                    raise
                 if isinstance(value,solara.toestand.Reactive):
                     assign_nested_value(layers.value, keys, solara.reactive(src_value))
                 else:
@@ -369,7 +703,7 @@ def store_info_to_session():
         })
     for attr in ['hazard', 'tally_is_available', 'selected_policies','center',
                 'bounds','selected_layer','render_count','implementation_capacity_score',
-                'data_import_method','map_info_button','map_info_detail']:
+                'data_import_method','map_info_button','map_info_detail'] + FLOOD_CASUALTY_STATE_KEYS:
         print('saving',attr, layers.value[attr].value)
         store_in_session_storage(attr, layers.value[attr].value)
 
@@ -388,22 +722,34 @@ def reload_info_from_session():
        
     for attr in ['hazard', 'tally_is_available', 'selected_policies','center',
                 'bounds','selected_layer','render_count','implementation_capacity_score',
-                'data_import_method','map_info_button','map_info_detail']:
+                'data_import_method','map_info_button','map_info_detail'] + FLOOD_CASUALTY_STATE_KEYS:
         session_data = read_from_session_storage(attr)
         if session_data is not None:
             print('reloading',attr, session_data)
             layers.value[attr].set(session_data)
 
+    if (read_from_session_storage('flood_casualty_model') is None
+            and layers.value['hazard'].value == 'flood'
+            and layers.value['tally_is_available'].value):
+        layers.value['flood_casualty_model'].set('legacy-depth')
+        layers.value['flood_casualty_result_metadata'].set({
+            'model': 'legacy-depth', 'status': 'Uncalibrated result restored from an older session',
+        })
+
 reset_counter = solara.reactive(0)
 
 def reset_session():
     reset_counter.value += 1
+    clear_notifications()
+    scenario_name.set("")
+    is_public.set(True)
+    save_status.set("")
     store_in_session_storage('population_displacement_consensus', None)
     for layer_name in layers.value['layers'].keys():
         store_in_session_storage(layer_name, None)
     for attr in ['hazard', 'tally_is_available', 'selected_policies','center',
                 'bounds','selected_layer','render_count','implementation_capacity_score',
-                'data_import_method','map_info_button','map_info_detail']:
+                'data_import_method','map_info_button','map_info_detail'] + FLOOD_CASUALTY_STATE_KEYS:
         store_in_session_storage(attr, None)
     store_in_session_storage('tally', None)
     store_in_session_storage('tally_geo', None)
@@ -418,62 +764,172 @@ def create_metadata(data):
     m = dict()
     m['hazard'] = data['hazard']
     m['infra'] = data['infra']
+    cleaned_name = scenario_name.value.strip()
+    m['scenario_name'] = cleaned_name if cleaned_name else None
     m['datetime_analysis'] = data['datetime_analysis']
     m['datetime_upload'] = datetime.datetime.utcnow()
+    m['is_public'] = is_public.value
     if user.value:
         m['user_id'] = user.value.get_unique_id()
     else:
         m['user_id'] = None
     return m
 
+def build_scenario_basename(metadata):
+    date_string = metadata['datetime_upload'].strftime('%Y%m%d%H%M%S')
+    cleaned_name = (metadata.get('scenario_name') or "").strip()
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", cleaned_name).strip("_")
+    if not slug:
+        slug = "SCENARIO"
+    
+    is_pub = metadata.get('is_public', True)
+    if is_pub:
+        return f'PUBLIC_{date_string}_{slug}'
+    else:
+        return f'PRIVATE_{date_string}_{slug}'
+
 @task 
 def save_app_state():
-    data = clone_app_state(layers.value)
-    metadata = create_metadata(data)
-    print('metadata', metadata)
-    date_string = metadata['datetime_upload'].strftime('%Y%m%d%H%M%S')
-    basename = f'TCDSE_SESSION_{date_string}_PKL'
-    for ext, var in zip(['data','metadata'],[data,metadata]):
-        filename = f'{basename}.{ext}'
-        with tempfile.TemporaryDirectory() as temp_dir:
-            with open(os.path.join(temp_dir,filename), 'wb') as fileObj:
-                pickle.dump(var, fileObj)
-            if storage.value is not None:
-                print('uploading file', filename)
-                storage.value.upload_file(os.path.join(temp_dir,filename), filename)
-                os.unlink(os.path.join(temp_dir, filename))
+    save_status.set("")
+    try:
+        data = clone_app_state(layers.value)
+        metadata = create_metadata(data)
+        print('metadata', metadata)
+        basename = build_scenario_basename(metadata)
+        for ext, var in zip(['data','metadata'],[data,metadata]):
+            filename = f'{basename}.{ext}'
+            with tempfile.TemporaryDirectory() as temp_dir:
+                with open(os.path.join(temp_dir,filename), 'wb') as fileObj:
+                    pickle.dump(var, fileObj)
+                if storage.value is not None:
+                    print('uploading file', filename)
+                    storage.value.upload_file(os.path.join(temp_dir,filename), filename)
+                    os.unlink(os.path.join(temp_dir, filename))
+        save_status.set("success")
+    except Exception as e:
+        save_status.set(f"error: {str(e)}")
+        raise e
 
 def generic_layer_colors(feature):
     return None
 
-def generic_layer_click_handler(event=None, feature=None, id=None, properties=None, **kwargs):
+
+def constraint_layer_colors(feature):
+    geometry = (feature or {}).get("geometry", {}) or {}
+    geometry_type = geometry.get("type", "")
+    if geometry_type in {"Polygon", "MultiPolygon"}:
+        return {
+            "color": "#2b82cb",
+            "weight": 3,
+            "opacity": 1,
+            "fillColor": "#2b82cb",
+            "fillOpacity": 0.5,
+            "dashArray": "8 6",
+            "pane": "markerPane",
+        }
+    if geometry_type in {"LineString", "MultiLineString"}:
+        return {
+            "color": "#2b82cb",
+            "weight": 4,
+            "opacity": 1,
+            "dashArray": "10 6",
+            "pane": "markerPane",
+        }
+    return {
+        "color": "#2b82cb",
+        "weight": 3,
+        "opacity": 1,
+        "fillColor": "#2b82cb",
+        "fillOpacity": 0.9,
+        "radius": 6,
+        "pane": "markerPane",
+    }
+
+def ensure_map_info_state():
+    if 'map_info_detail' not in layers.value:
+        layers.value['map_info_detail'] = solara.reactive({})
+    if 'map_info_button' not in layers.value:
+        layers.value['map_info_button'] = solara.reactive("summary")
+
+def open_map_info(properties):
+    ensure_map_info_state()
     layers.value['map_info_detail'].set(properties)
-    layers.value['map_info_button'].set("detail")  
+    layers.value['map_info_button'].set("detail")
+    selected_tab.set(MAP_INFO_TAB_INDEX)
+
+def generic_layer_click_handler(event=None, feature=None, id=None, properties=None, **kwargs):
+    open_map_info(properties)
 
 def building_colors(feature):
     ds = feature['properties']['ds']
     return {'fillColor': ds_to_color[ds], 'color': 'black'}
 
 def building_click_handler(event=None, feature=None, id=None, properties=None, **kwargs):
-    layers.value['map_info_detail'].set(properties)
-    layers.value['map_info_button'].set("detail")  
+    open_map_info(properties)
 
 def road_node_click_handler(event=None, feature=None, id=None, properties=None, **kwargs):
-    #print(properties)
-    layers.value['map_info_detail'].set(properties)
-    layers.value['map_info_button'].set("detail")  
+    open_map_info(properties)
 
 def road_edge_colors(feature):
     is_damaged = feature['properties']['is_damaged']
     if is_damaged:
-        return {'color': 'black',  'dashArray': '8'}
+        return {'color': 'black', 'weight': 6}
     else:
-        return {'color': 'black',  'dashArray': '0'}
+        return {'color': 'black', 'weight': 3}
+
+
+def create_road_edges_layer(df, name, click_handler):
+    if df is None or len(df) == 0:
+        return ipyleaflet.LayerGroup(layers=(), name=name)
+
+    if "is_damaged" in df.columns:
+        damaged_mask = df["is_damaged"].fillna(False).astype(bool)
+    else:
+        damaged_mask = pd.Series(False, index=df.index)
+
+    undamaged_df = df[~damaged_mask]
+    damaged_df = df[damaged_mask]
+    sub_layers = []
+
+    if len(undamaged_df) > 0:
+        undamaged_layer = ipyleaflet.GeoJSON(
+            data=json.loads(undamaged_df.to_json()),
+            name=f"{name}-undamaged",
+            pane="infrastructurePane",
+            options=["pane"],
+            style={"color": "black", "weight": 3, "opacity": 1},
+            hover_style={"color": "orange", "weight": 4, "opacity": 1},
+        )
+        undamaged_layer.on_click(click_handler)
+        sub_layers.append(undamaged_layer)
+
+    if len(damaged_df) > 0:
+        damaged_outline_layer = ipyleaflet.GeoJSON(
+            data=json.loads(damaged_df.to_json()),
+            name=f"{name}-damaged-outline",
+            pane="infrastructurePane",
+            options=["pane"],
+            style={"color": "black", "weight": 6, "opacity": 1},
+            hover_style={"color": "black", "weight": 6, "opacity": 1},
+        )
+        damaged_outline_layer.on_click(click_handler)
+        sub_layers.append(damaged_outline_layer)
+
+        damaged_core_layer = ipyleaflet.GeoJSON(
+            data=json.loads(damaged_df.to_json()),
+            name=f"{name}-damaged-core",
+            pane="infrastructurePane",
+            options=["pane"],
+            style={"color": ds_to_color[4], "weight": 3, "opacity": 1},
+            hover_style={"color": "#ff8c00", "weight": 4, "opacity": 1},
+        )
+        damaged_core_layer.on_click(click_handler)
+        sub_layers.append(damaged_core_layer)
+
+    return ipyleaflet.LayerGroup(layers=tuple(sub_layers), name=name)
 
 def road_edge_click_handler(event=None, feature=None, id=None, properties=None, **kwargs):
-    #print(properties)
-    layers.value['map_info_detail'].set(properties)
-    layers.value['map_info_button'].set("detail") 
+    open_map_info(properties)
 
 def power_edge_colors(feature):
     is_damaged = feature['properties'].get('is_damaged', False)
@@ -483,88 +939,128 @@ def power_edge_colors(feature):
         return {'color': 'blue',  'dashArray': '0'}
 
 def power_edge_click_handler(event=None, feature=None, id=None, properties=None, **kwargs):
-    #print(properties)
-    layers.value['map_info_detail'].set(properties)
-    layers.value['map_info_button'].set("detail")  
+    open_map_info(properties)
 
 def landuse_click_handler(event=None, feature=None, id=None, properties=None, **kwargs):
-    layers.value['map_info_detail'].set(properties)
-    layers.value['map_info_button'].set("detail")  
+    open_map_info(properties)
 
-@solara.memoize(key=lambda feature: (feature['properties']['luf']))
+def intensity_click_handler(event=None, feature=None, id=None, properties=None, **kwargs):
+    open_map_info(properties)
+
 def landuse_colors(feature):
-    #print(feature)
-    luf_type = set(feature['properties']['luf'].lower().replace('(','').replace(')','').split())
-    if {'high','residential','density'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#AF2418'}
-    elif {'medium','residential','density'}.issubset(luf_type) or {'moderate','residential','density'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#EB5149'}
-    elif {'low','residential','density'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#EF8784'}
-    elif {'commercial','residential'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#B73A51'}
-    elif {'water'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#9DEFE6'}
-    elif {'agriculture'}.issubset(luf_type) or {'agricultural'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#FFFFB2'}
-    elif {'forest'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#3D8A26'}
-    elif {'industry'}.issubset(luf_type) or {'industrial'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#8A00FF'}
-    elif {'road'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#949595'}
-    elif {'railway'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#595959'}
-    elif {'logistical'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#E1CDCB'}
-    elif {'urban','green'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#9EDA43'}
-    elif {'sports'}.issubset(luf_type) or {'leisure'}.issubset(luf_type) or {'recreational'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#B6D1A9'}
-    elif {'pasture'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#E6E669'}
-    elif {'wetland'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#A5A6F9'}
-    elif {'public'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#8A60FF'}
-    elif {'commercial'}.issubset(luf_type):
-        luf_color = {'color': 'black', 'fillColor': '#BD55EB'}
-    else:
-        luf_color = {'color': 'black','fillColor': 'orange'} 
-    return luf_color
+    properties = feature.get("properties", {})
+    luf_value = str(properties.get("luf", "") or "")
+    norm_luf = re.sub(r"[^a-z0-9]", "", luf_value.lower())
+    if norm_luf in SLD_COLOR_MAP:
+        return landuse_style(SLD_COLOR_MAP[norm_luf])
+    for key, color in SLD_COLOR_MAP.items():
+        if key and (key in norm_luf or norm_luf in key):
+            return landuse_style(color)
+
+    luf_type = set(luf_value.lower().replace('(','').replace(')','').split())
+    if {'continuous', 'urban', 'fabric'}.issubset(luf_type):
+        return landuse_style('#800000')
+    if {'discontinuous', 'dense', 'urban', 'fabric'}.issubset(luf_type):
+        return landuse_style('#BF0000')
+    if {'discontinuous', 'medium', 'density', 'urban', 'fabric'}.issubset(luf_type):
+        return landuse_style('#FF4040')
+    if {'discontinuous', 'low', 'density', 'urban', 'fabric'}.issubset(luf_type):
+        return landuse_style('#FF8080')
+    if {'discontinuous', 'very', 'low', 'density', 'urban', 'fabric'}.issubset(luf_type):
+        return landuse_style('#FFBFBF')
+    if {'isolated', 'structures'}.issubset(luf_type):
+        return landuse_style('#CC6666')
+    if {'industrial', 'commercial', 'public', 'military', 'private', 'units'}.issubset(luf_type):
+        return landuse_style('#CC4DF2')
+    if {'fast', 'transit', 'roads'}.issubset(luf_type):
+        return landuse_style('#959595')
+    if {'other', 'roads'}.issubset(luf_type):
+        return landuse_style('#B3B3B3')
+    if {'railways'}.issubset(luf_type) or {'railway'}.issubset(luf_type):
+        return landuse_style('#595959')
+    if {'port', 'areas'}.issubset(luf_type):
+        return landuse_style('#E6CCCC')
+    if {'airports'}.issubset(luf_type) or {'airport'}.issubset(luf_type):
+        return landuse_style('#E6CCCC')
+    if {'mineral', 'extraction'}.issubset(luf_type):
+        return landuse_style('#A64D00')
+    if {'construction', 'sites'}.issubset(luf_type):
+        return landuse_style('#FF4DFF')
+    if {'without', 'current', 'use'}.issubset(luf_type):
+        return landuse_style('#FFA6FF')
+    if {'green', 'urban', 'areas'}.issubset(luf_type):
+        return landuse_style('#A6FF80')
+    if {'sports', 'leisure'}.issubset(luf_type) or {'recreational'}.issubset(luf_type):
+        return landuse_style('#A6E64D')
+    if {'arable', 'land'}.issubset(luf_type):
+        return landuse_style('#FFFFA8')
+    if {'permanent', 'crops'}.issubset(luf_type):
+        return landuse_style('#E68000')
+    if {'pastures'}.issubset(luf_type) or {'pasture'}.issubset(luf_type):
+        return landuse_style('#E6A64D')
+    if {'complex', 'mixed', 'cultivation'}.issubset(luf_type):
+        return landuse_style('#E6E64D')
+    if {'orchards'}.issubset(luf_type):
+        return landuse_style('#F2A64D')
+    if {'forests'}.issubset(luf_type) or {'forest'}.issubset(luf_type):
+        return landuse_style('#00A600')
+    if {'herbaceous'}.issubset(luf_type):
+        return landuse_style('#A6F200')
+    if {'open', 'spaces', 'vegetation'}.issubset(luf_type):
+        return landuse_style('#E6E64D')
+    if {'wetlands'}.issubset(luf_type) or {'wetland'}.issubset(luf_type):
+        return landuse_style('#A6A6FF')
+    if {'water', 'bodies'}.issubset(luf_type) or {'water'}.issubset(luf_type):
+        return landuse_style('#00CCFF')
+    if luf_type == {'residential'}:
+        return landuse_style('#FF4040')
+    if {'high', 'residential', 'density'}.issubset(luf_type):
+        return landuse_style('#800000')
+    if {'medium', 'residential', 'density'}.issubset(luf_type) or {'moderate', 'residential', 'density'}.issubset(luf_type):
+        return landuse_style('#FF4040')
+    if {'low', 'residential', 'density'}.issubset(luf_type):
+        return landuse_style('#FF8080')
+    if {'commercial', 'residential'}.issubset(luf_type):
+        return landuse_style('#CC4DF2')
+    if {'industry'}.issubset(luf_type) or {'industrial'}.issubset(luf_type):
+        return landuse_style('#CC4DF2')
+    if {'road'}.issubset(luf_type):
+        return landuse_style('#B3B3B3')
+    if {'public'}.issubset(luf_type):
+        return landuse_style('#CC4DF2')
+    return landuse_style('orange')
 
 
 
 def create_map_layer(df, name):
     if name == "intensity":
-        # Take the largest 500_000 values to display
-        im_col = 'pga' if 'pga' in df.columns else 'im'
-        df_non_zero = df[df[im_col] > 0]
-        df_limited = df_non_zero.sample(min(len(df_non_zero),500_000))
-        df_limited[im_col] = df_limited[im_col] / df_limited[im_col].max()
-        #df_limited = df.sort_values(by=im_col,ascending=False).head(500_000)
-        locs = np.array([df_limited.geometry.y.to_list(), df_limited.geometry.x.to_list(), df_limited[im_col].to_list()]).transpose().tolist()
-        map_layer = ipyleaflet.Heatmap(locations=locs, radius = 5, blur = 1, name = name) 
+        map_layer = create_intensity_layer(
+            df, intensity_click_handler, layers.value['hazard'].value,
+            layers.value['earthquake_intensity_unit'].value, name=name,
+        )
     elif name == "landuse":
+        style_callback = landuse_colors if "luf" in df.columns else generic_layer_colors
         map_layer = ipyleaflet.GeoJSON(data = json.loads(df.to_json()), name = name,
+            pane="landusePane",
+            options=["pane"],
+            bottom=True,
             style={'opacity': 1, 'dashArray': '0', 'fillOpacity': 1, 'weight': 1},
             hover_style={'color': 'white', 'dashArray': '0', 'fillOpacity': 1},
-            style_callback=landuse_colors)
+            style_callback=style_callback)
         map_layer.on_click(landuse_click_handler)
     elif name == "building":
         map_layer = ipyleaflet.GeoJSON(data = json.loads(df.to_json()), name = name,
+            pane="buildingPane",
+            options=["pane"],
             style={'opacity': 1, 'dashArray': '0', 'fillOpacity': 1, 'weight': 1},
             hover_style={'color': 'white', 'dashArray': '0', 'fillOpacity': 1},
             style_callback=building_colors)
         map_layer.on_click(building_click_handler)
     elif name == "road edges":
-        map_layer = ipyleaflet.GeoJSON(data = json.loads(df.to_json()), name = name,
-            hover_style={'color': 'orange'},
-            style_callback=road_edge_colors)
-        map_layer.on_click(road_edge_click_handler)
+        map_layer = create_road_edges_layer(df, name, road_edge_click_handler)
     elif name == "road nodes":
         df_squares = df.copy()
-        half_side = 0.00005
+        half_side = 0.00003
         df_squares['geometry']  = df['geometry'].apply(lambda point: Polygon([
                     (point.x - half_side, point.y - half_side),
                     (point.x + half_side, point.y - half_side),
@@ -572,8 +1068,10 @@ def create_map_layer(df, name):
                     (point.x - half_side, point.y + half_side)
                 ]))
         map_layer = ipyleaflet.GeoJSON(data = json.loads(df_squares.to_json()), name = name,
-            style={'opacity': 1, 'dashArray': '0', 'fillOpacity': 0.8, 'weight': 1},
-            hover_style={'color': 'orange', 'dashArray': '0', 'fillOpacity': 0.5})
+            pane="infrastructureNodePane",
+            options=["pane"],
+            style={'color': 'black', 'fillColor': 'black', 'opacity': 1, 'dashArray': '0', 'fillOpacity': 1, 'weight': 1},
+            hover_style={'color': 'orange', 'fillColor': 'black', 'dashArray': '0', 'fillOpacity': 1, 'weight': 1.5})
         map_layer.on_click(road_node_click_handler)
     elif name == "power nodes":
         markers = []
@@ -603,17 +1101,26 @@ def create_map_layer(df, name):
                 
             markers.append(marker)
         map_layer= ipyleaflet.MarkerCluster(markers=markers, name = name,
+                                                   pane="infrastructureNodePane",
+                                                   options=["pane"],
                                                    disable_clustering_at_zoom=5)
     elif name == 'power edges':
         map_layer = ipyleaflet.GeoJSON(data = json.loads(df.to_json()), name = name,
+            pane="infrastructurePane",
+            options=["pane"],
             hover_style={'color': 'orange'},
             style_callback=power_edge_colors)
         map_layer.on_click(power_edge_click_handler)
     else:
+        target_pane = "markerPane" if name == "constraint" else "overlayPane"
+        style_callback = constraint_layer_colors if name == "constraint" else generic_layer_colors
+        base_style = constraint_layer_colors({"geometry": {"type": "Polygon"}}) if name == "constraint" else {'opacity': 1, 'dashArray': '9', 'fillOpacity': 0.5, 'weight': 1}
+        hover_style = {'color': '#1d4ed8', 'dashArray': '0', 'fillOpacity': 0.6, 'weight': 4} if name == "constraint" else {'color': 'white', 'dashArray': '0', 'fillOpacity': 0.5}
         map_layer = ipyleaflet.GeoJSON(data = json.loads(df.to_json()), name = name,
-            style={'opacity': 1, 'dashArray': '9', 'fillOpacity': 0.5, 'weight': 1},
-            hover_style={'color': 'white', 'dashArray': '0', 'fillOpacity': 0.5},
-            style_callback=generic_layer_colors)
+            pane=target_pane,
+            style=base_style,
+            hover_style=hover_style,
+            style_callback=style_callback)
         map_layer.on_click(generic_layer_click_handler)
     return map_layer
 
@@ -631,8 +1138,14 @@ def fast_transform_xy(T,x,y):
     return second_pass[0], second_pass[1]
 
 def read_tiff(file_bytes):
-    byte_io = io.BytesIO(file_bytes)
+    from tomorrowcities.backend.uploads import validate_raster_size
+    byte_io = io.BytesIO(file_bytes) if isinstance(file_bytes, (bytes, bytearray)) else file_bytes
     with rasterio.open(byte_io) as src:
+        current_crs = src.crs
+        target_crs = 'EPSG:4326'
+        transform, width, height = calculate_default_transform(current_crs, target_crs, src.width, src.height, *src.bounds)
+        validate_raster_size(src.width, src.height, src.count)
+        validate_raster_size(width, height, src.count)
         if src.nodata == None:
             ims = src.read()
             # when nodata is not specificed, do my best to clean data
@@ -652,9 +1165,6 @@ def read_tiff(file_bytes):
                 band_names[b] = 'im'
             else:
                 band_names[b] = f'im{b+1}'
-    current_crs = src.crs
-    target_crs = 'EPSG:4326'
-    transform, width, height = calculate_default_transform(current_crs, target_crs, src.width, src.height, *src.bounds)
     ims_transformed = np.zeros((n_bands, height, width))
 
     print('start reproject ..........')
@@ -668,13 +1178,22 @@ def read_tiff(file_bytes):
             dst_crs=target_crs,
             resampling=Resampling.nearest)
 
-    lon_pos, lat_pos = np.meshgrid(range(width),range(height))
+    # Construct points only for positive pixels, in the same row-major order
+    # and at exactly the same cell centres as the previous full-grid import.
+    lat_pos, lon_pos = np.nonzero((ims_transformed > 0).any(axis=0))
     print('start transform ..........')
     #lon, lat = rasterio.transform.xy(transform,lat_pos.flatten(),lon_pos.flatten())
-    lon, lat = fast_transform_xy(transform,lat_pos.flatten(),lon_pos.flatten())
+    lon, lat = fast_transform_xy(transform,lat_pos,lon_pos)
     print('start dataframe ..........')
-    gdf = gpd.GeoDataFrame({band_names[i]:ims_transformed[i].flatten() for i in range(n_bands)},
-            geometry = gpd.points_from_xy(lon, lat, crs="EPSG:4326"))
+    gdf = gpd.GeoDataFrame({band_names[i]:ims_transformed[i, lat_pos, lon_pos] for i in range(n_bands)},
+            geometry = gpd.points_from_xy(lon, lat, crs="EPSG:4326"), index=lat_pos * width + lon_pos)
+    # Keep only grid geometry metadata, not a second copy of the raster array.
+    # Road flood assignment can then use the actual wet cells rather than
+    # extrapolating from sparse positive cell-centre points.
+    gdf.attrs['raster_grid'] = {
+        'transform': tuple(transform)[:6], 'width': width, 'height': height,
+        'crs': target_crs,
+    }
     #gdf = gdf.rename(columns={0:'im'})
     # return only the non-zero intensity measures
     return gdf[(gdf.drop(columns='geometry')>0).any(axis=1)]
@@ -761,7 +1280,14 @@ def VulnerabilityFunctionDisplayer(vuln_func):
             },
         ],
     }
-    solara.FigureEcharts(option=options) 
+    chart_key = f"vulnerability:{vuln_func['id']}:{vuln_func['imt']}"
+    ClientResizeTrigger(
+        children=solara.FigureEcharts(
+            option=options,
+            attributes={"style": "height:320px; width:100%; min-width:0;"},
+        ),
+        trigger_key=chart_key,
+    )
 
 
 @solara.component
@@ -872,72 +1398,390 @@ def MetricParameters():
             solara.Text('Minimum Water Level Threshold for Culverts (meters)')
             solara.SliderFloat(label=None, value=threshold_culvert_water_height, min=0,max=3)
 
+        with solara.Card(title='Flood Casualty Parameters', subtitle='Scenario assumptions'):
+            solara.Select(label='Flood casualty model',
+                          values=[FLOOD_CASUALTY_MODEL, 'legacy-depth'],
+                          value=layers.value['flood_casualty_model'])
+            if layers.value['flood_casualty_model'].value == FLOOD_CASUALTY_MODEL:
+                solara.Info('Provisional scenario screening, not a locally calibrated forecast. '
+                            'Defaults assume still water without debris. GIRI depth maps do not '
+                            'supply velocity, warning effectiveness or health vulnerability. '
+                            'Review these assumptions and rerun after changes.')
+                for field, label, low, high, step in [
+                    ('velocity_m_s', 'Assumed flow velocity (m/s)', 0, 10, 0.1),
+                    ('debris_factor', 'Assumed debris hazard factor', 0, 1, 0.5),
+                    ('area_vulnerability', 'Area vulnerability (3–9)', 3, 9, 0.5),
+                    ('people_vulnerability', 'People vulnerability (0–2)', 0, 2, 0.01),
+                    ('floor_height_m', 'Assumed floor-to-floor height (m)', 1, 6, 0.1),
+                    ('occupancy_fraction', 'Fraction of residents present (0–1)', 0, 1, 0.05),
+                    ('evacuation_fraction', 'Fraction evacuated safely before exposure (0–1)', 0, 1, 0.05),
+                    ('shelter_fraction', 'Additional safe shelter fraction (0–1)', 0, 1, 0.05),
+                ]:
+                    with solara.Column(gap='4px', style={
+                        'width': '100%', 'min-width': '0', 'flex-shrink': '0', 'margin-bottom': '12px',
+                    }):
+                        solara.Text(label, style={
+                            'display': 'block', 'white-space': 'normal',
+                            'overflow-wrap': 'anywhere', 'line-height': '1.4',
+                        })
+                        solara.SliderFloat(label=None, value=layers.value['flood_casualty_' + field],
+                                           min=low, max=high, step=step)
+                solara.Markdown('[Method and parameter definitions](/docs/flood).')
+            else:
+                solara.Warning('Legacy comparison only: uncalibrated depth curve applied to all '
+                               'residents in DS2+ buildings. No floor, evacuation or shelter model. '
+                               'Above 6 m the endpoint is held at 74.38%.')
+
+            if layers.value['hazard'].value == 'flood':
+                result_metadata = layers.value['flood_casualty_result_metadata'].value
+                if result_metadata:
+                    solara.Style('''
+                        .flood-casualty-download .solara-file-download-container {
+                            width: 100%;
+                            max-width: 100%;
+                            min-width: 0;
+                        }
+                        .flood-casualty-download .v-btn__content {
+                            flex: 1 1 auto;
+                            min-width: 0;
+                            white-space: normal;
+                            overflow-wrap: anywhere;
+                        }
+                        .flood-casualty-download .v-icon {
+                            flex-shrink: 0;
+                        }
+                    ''')
+                    with solara.Div(classes=['flood-casualty-download'], style={
+                        'width': '100%', 'max-width': '100%', 'min-width': '0',
+                    }):
+                        with solara.FileDownload(json.dumps(result_metadata, indent=2),
+                                                 'flood_casualty_method.json', mime_type='application/json'):
+                            solara.Button('Download casualty assumptions', icon_name='mdi-download',
+                                          block=True, style={
+                                              'max-width': '100%', 'height': 'auto', 'min-height': '36px',
+                                              'white-space': 'normal', 'line-height': '1.4',
+                                              'padding': '8px 12px',
+                                          })
+
         # with solara.Card(title='Landslide Parameters',subtitle='Choose the parameters for the landslide simulation'):
         #     solara.SliderInt(label='Number of Monte-Carlo Trials', value=landslide_max_trials, min=1,max=100)
 
 @solara.component
 def MetricWidget(name, description, value, max_value, render_count, icon=None):
-    value, set_value = solara.use_state_or_update(value)
-    max_value, set_max_value = solara.use_state_or_update(max_value)
-    options = { 
-        "series": [ {
-                "type": 'gauge',  
-                "min": 0,
-                "name": description,
-                "radius": '90%', # Reduce radius slightly to accommodate lower value
-                "center": ['50%', '65%'], # Move up closer to text
-                "max": max(1,max_value), # workaround when max_value = 0
-                "startAngle": 180,
-                "endAngle": 0,
-                "progress": {"show": True, "width": 8}, # Thinner line
-                "pointer": { "show": False},
-                "axisLine": {"lineStyle": {"width": 8, "color": [ # Thinner line
-                    #[0.25, 'hotpink'],
-                    #[0.5, 'red'],
-                    #[0.75, 'brown'],
-                    [1, '#ADADAD']
-                ]}},
-                "axisTick": {"show": False},
-                "splitLine": {"show": False},            
-                "axisLabel": {"show": False},
-                "anchor": {"show": False},
-                "title": {"show": False},
-                "detail": {
-                    "valueAnimation": True,
-                    "offsetCenter": [0, '50%'], # Move value below the arc
-                    "fontSize": 20,
-                    "color": 'inherit'},
-                #"title": {"fontSize": 12},
-                "data": [{"value": value, "name": name}]}]}
-    print(f'value/max_value {value}:{max_value}')
+    _ = render_count
+    if name == 'metric8':
+        # Keep labels concise even when an older saved scenario supplies its old description.
+        description = 'Casualties'
+    safe_value = 0 if value is None else value
+    safe_max_value = max(1, 0 if max_value is None else max_value)
+    progress_ratio = min(max(safe_value / safe_max_value, 0), 1)
+    print(f'value/max_value {safe_value}:{safe_max_value}')
 
-    with solara.Card(elevation=2, style={"height": "240px", "padding": "2px", "text-align": "center", "border-radius": "8px"}):
+    with solara.Card(elevation=2, style={"height": "240px", "padding": "2px", "text-align": "center", "border-radius": "8px", "overflow": "hidden"}):
         with solara.Column(align="center", gap="0px"): # Center stack, tight gap
             if icon:
                 solara.Image(icon, width="75px") 
             # Visible Label, Fixed Height for Alignment, vertically centered
-            solara.Text(description, style={"font-weight": "bold", "font-size": "12px", "height": "55px", "display": "flex", "align-items": "center", "justify-content": "center", "margin-top": "4px", "line-height": "1.2"})
-            solara.FigureEcharts(option=options, attributes={"style": "height:100px; width:100%; display: flex; justify-content: center; align-items: center;"}) #min-width: 80px;
+            solara.Text(description, style={"font-weight": "bold", "font-size": "14px", "height": "55px", "display": "flex", "align-items": "center", "justify-content": "center", "margin-top": "4px", "line-height": "1.2"})
+            MetricGauge(progress_ratio=progress_ratio, value_text=str(safe_value))
+
+
+def create_distribution_chart(dataframe: pd.DataFrame, column_name: str, title: str, sort_order=None):
+    if dataframe is None:
+        return None
+
+    # Case-insensitive column search with common aliases
+    target_col = None
+    aliases = {
+        'occbld': ['occbld', 'occ_bld', 'occupancy', 'occupancy_type'],
+        'codelevel': ['codelevel', 'code_level', 'codelevel_type'],
+        'nstoreys': ['nstoreys', 'storeys', 'number_of_storeys', 'stories', 'nstories'],
+        'lrstype': ['lrstype', 'lrs_type', 'lrstype_type', 'material'],
+        'nind': ['nind', 'household_size', 'size', 'members'],
+        'income': ['income', 'income_level', 'income_type'],
+        'gender': ['gender', 'sex'],
+        'age': ['age', 'age_group'],
+        'education': ['education', 'edu'],
+        'employment': ['employment', 'job', 'work']
+    }
+    
+    col_lower = column_name.lower()
+    search_names = [col_lower] + aliases.get(col_lower, [])
+    
+    for col in dataframe.columns:
+        if col.lower() in search_names:
+            target_col = col
+            break
+            
+    if target_col is None:
+        return None
+
+    column_name = target_col
+    series = dataframe[column_name].dropna()
+    if series.empty:
+        return None
+
+    counts = series.value_counts().reset_index()
+    counts.columns = [column_name, "Count"]
+
+    if sort_order is not None:
+        counts[column_name] = pd.Categorical(counts[column_name], categories=sort_order, ordered=True)
+        counts = counts.sort_values(column_name)
+    else:
+        try:
+            counts = counts.sort_values(column_name)
+        except Exception:
+            counts = counts.sort_values("Count", ascending=False)
+
+    counts["Label"] = counts[column_name].astype(str)
+    counts["Percent"] = (counts["Count"] / counts["Count"].sum() * 100).round(1)
+
+    return {
+        "title": {"text": title, "left": "center", "textStyle": {"fontSize": 14, "fontWeight": 700}},
+        "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
+        "grid": {"left": 40, "right": 20, "top": 55, "bottom": 80},
+        "xAxis": {
+            "type": "category",
+            "data": counts["Label"].tolist(),
+            "axisLabel": {"interval": 0, "rotate": 25, "fontSize": 11},
+        },
+        "yAxis": {"type": "value", "name": "Count", "nameTextStyle": {"fontSize": 11}},
+        "series": [
+            {
+                "type": "bar",
+                "data": counts["Count"].tolist(),
+                "itemStyle": {
+                    "color": {
+                        "type": "linear",
+                        "x": 0,
+                        "y": 0,
+                        "x2": 0,
+                        "y2": 1,
+                        "colorStops": [
+                            {"offset": 0, "color": "#235789"},
+                            {"offset": 1, "color": "#7fb7df"},
+                        ],
+                    },
+                    "borderRadius": [6, 6, 0, 0],
+                },
+                "label": {
+                    "show": True,
+                    "position": "top",
+                    "formatter": [f"{value}%" for value in counts["Percent"].tolist()],
+                    "fontSize": 11,
+                },
+            }
+        ],
+        "backgroundColor": "transparent",
+    }
+
+
+@solara.component
+def ChartCard(option):
+    with solara.Card(
+        elevation=1,
+        classes=["generated-chart-card"],
+        style={
+            "padding": "2px",
+            "borderRadius": "12px",
+            "border": "1px solid rgba(31, 42, 51, 0.08)",
+            "background": "#fcfdff",
+            "overflow": "hidden",
+            "width": "100%",
+            "maxWidth": "100%",
+        },
+    ):
+        with solara.Column(classes=["generated-chart-card-body"], style={"padding": "0", "margin": "0", "width": "100%", "maxWidth": "100%", "overflow": "hidden"}):
+            ClientResizeTrigger(
+                children=solara.FigureEcharts(
+                    option=option,
+                    attributes={"style": "height:clamp(260px, 72vw, 340px); width:100%; max-width:100%; min-width:0; overflow:hidden;"},
+                ),
+                trigger_key=f"chart-card:{hash(json.dumps(option, sort_keys=True, default=str))}",
+            )
+
+
+@solara.component
+def GeneratedDataTablesCharts(layers=layers, scenario_label=None, source_label=None, refresh_key=None):
+    _ = refresh_key
+
+    def get_layer_table_data(layer_name):
+        layer = layers.value["layers"][layer_name]
+        data_value = layer["data"].value
+        if data_value is not None:
+            return data_value
+        return layer["df"].value
+
+    buildings = get_layer_table_data("building")
+    households = get_layer_table_data("household")
+    individuals = get_layer_table_data("individual")
+
+    if buildings is None:
+        solara.Info("There is no exposure data yet.")
+        return
+
+    def render_generated_data_table(dataframe, card_title):
+        with solara.Column(classes=["generated-data-desktop"], style={"width": "100%", "minWidth": "0"}):
+            solara.DataFrame(dataframe, items_per_page=10)
+
+    solara.Style("""
+        .responsive-chart-container {
+            display: flex !important;
+            flex-wrap: wrap !important;
+            gap: 16px !important;
+            width: 100% !important;
+            padding: 0 !important;
+            margin: 0 !important;
+        }
+        .generated-chart-card {
+            width: 100% !important;
+            max-width: 100% !important;
+            box-sizing: border-box !important;
+        }
+        .generated-chart-card .v-card__text,
+        .generated-chart-card-body {
+            padding: 0 !important;
+            margin: 0 !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            box-sizing: border-box !important;
+        }
+        .responsive-chart-container > div {
+            flex: 0 0 calc(50% - 8px) !important;
+            max-width: calc(50% - 8px) !important;
+            min-width: 0 !important;
+            margin: 0 !important;
+            box-sizing: border-box !important;
+        }
+        .generated-data-desktop {
+            width: 100%;
+            max-width: 100%;
+            min-width: 0;
+        }
+        @media (max-width: 768px) {
+            .responsive-chart-container {
+                gap: 10px !important;
+                padding: 0 4px !important;
+            }
+            .responsive-chart-container > div {
+                flex: 0 0 calc(100% - 8px) !important;
+                max-width: calc(100% - 8px) !important;
+                min-width: 0 !important;
+                margin: 0 auto !important;
+            }
+            .generated-chart-card {
+                border-radius: 10px !important;
+            }
+            .generated-chart-card .v-sheet,
+            .generated-chart-card .echarts-for-react,
+            .generated-chart-card canvas {
+                max-width: 100% !important;
+            }
+        }
+        @media (max-width: 600px) {
+            .responsive-chart-container {
+                gap: 8px !important;
+                padding: 0 6px !important;
+            }
+            .responsive-chart-container > div {
+                flex: 0 0 calc(100% - 12px) !important;
+                max-width: calc(100% - 12px) !important;
+            }
+            .generated-chart-card {
+                padding: 0 !important;
+                border-radius: 8px !important;
+            }
+            .generated-chart-card-body .widget-image,
+            .generated-chart-card-body .js-plotly-plot,
+            .generated-chart-card-body > div {
+                max-width: 100% !important;
+            }
+        }
+    """)
+
+    building_df = pd.DataFrame(buildings.drop(columns="geometry", errors="ignore")) if isinstance(buildings, gpd.GeoDataFrame) else pd.DataFrame(buildings)
+    household_df = pd.DataFrame(households) if households is not None else None
+    individual_df = pd.DataFrame(individuals) if individuals is not None else None
+    scenario_items = []
+    if scenario_label:
+        scenario_items.append(("Scenario", scenario_label))
+    if source_label:
+        scenario_items.append(("Source", source_label))
+
+    with solara.lab.Tabs():
+        with solara.lab.Tab("Statistics"):
+            if scenario_items:
+                solara.Markdown("Scenario overview for the currently loaded analysis.")
+                with solara.Row(gap="16px", style={"flexWrap": "wrap", "margin-bottom": "8px"}):
+                    for label, value in scenario_items:
+                        with solara.Card(title=label, elevation=1, style={"minWidth": "180px", "maxWidth": "100%"}):
+                            solara.Text(str(value), style={"font-size": "1rem", "font-weight": "700", "line-height": "1.4"})
+            with solara.Row(gap="16px", style={"flexWrap": "wrap"}):
+                with solara.Card(title="Buildings", elevation=1, style={"minWidth": "180px"}):
+                    solara.Text(f"{len(building_df):,}", style={"font-size": "1.6rem", "font-weight": "800"})
+                with solara.Card(title="Households", elevation=1, style={"minWidth": "180px"}):
+                    solara.Text(f"{0 if household_df is None else len(household_df):,}", style={"font-size": "1.6rem", "font-weight": "800"})
+                with solara.Card(title="Individuals", elevation=1, style={"minWidth": "180px"}):
+                    solara.Text(f"{0 if individual_df is None else len(individual_df):,}", style={"font-size": "1.6rem", "font-weight": "800"})
+
+        with solara.lab.Tab("Building Data"):
+            solara.Markdown("Generated building attributes.")
+            render_generated_data_table(building_df, "Building")
+
+        with solara.lab.Tab("Building Charts"):
+            solara.Markdown("Distribution views for the generated building stock.")
+            with solara.Row(classes=["responsive-chart-container"]):
+                for option in [
+                    create_distribution_chart(building_df, "lrstype", "LRS Distribution"),
+                    create_distribution_chart(building_df, "occbld", "Occupancy Distribution"),
+                    create_distribution_chart(building_df, "codelevel", "Code Level Distribution"),
+                    create_distribution_chart(building_df, "nstoreys", "Storey Distribution"),
+                ]:
+                    if option is not None:
+                        ChartCard(option)
+
+        if household_df is not None:
+            with solara.lab.Tab("Household Data"):
+                solara.Markdown("Generated household attributes.")
+                render_generated_data_table(household_df, "Household")
+
+            with solara.lab.Tab("Household Charts"):
+                solara.Markdown("Distribution views for household composition.")
+                with solara.Row(classes=["responsive-chart-container"]):
+                    for option in [
+                        create_distribution_chart(household_df, "nind", "Household Size Distribution"),
+                        create_distribution_chart(household_df, "income", "Income Level Distribution", sort_order=["veryLowIncome", "lowIncome", "midIncome", "highIncome"]),
+                    ]:
+                        if option is not None:
+                            ChartCard(option)
+
+        if individual_df is not None:
+            with solara.lab.Tab("Individual Data"):
+                solara.Markdown("Generated individual attributes.")
+                render_generated_data_table(individual_df, "Individual")
+
+            with solara.lab.Tab("Individual Charts"):
+                solara.Markdown("Distribution views for individual demographics.")
+                with solara.Row(classes=["responsive-chart-container"]):
+                    for option in [
+                        create_distribution_chart(individual_df, "gender", "Gender Distribution"),
+                        create_distribution_chart(individual_df, "eduattstat", "Education Status Distribution"),
+                        create_distribution_chart(individual_df, "age", "Age Distribution"),
+                    ]:
+                        if option is not None:
+                            ChartCard(option)
 
 
 def import_data(fileinfo: solara.components.file_drop.FileInfo):
-    data_array = fileinfo['data']
-    extension = fileinfo['name'].split('.')[-1]
-    if extension == 'xlsx':
-        import io
-        data = pd.read_excel(io.BytesIO(data_array))
-    elif extension in ['tiff','tif']:
-        data = read_tiff(data_array)
-    elif extension.lower() in ['xml']:
-        data = read_gem_xml(data_array)
-    else:
-        json_string = data_array.decode('utf-8')
-        json_data = json.loads(json_string)
-        if "features" in json_data.keys():
-            data = gpd.GeoDataFrame.from_features(json_data['features'])
-        else:
-            import io
-            data = pd.read_json(io.StringIO(json_string))
+    with staged_upload(fileinfo) as path:
+        data = read_upload(path, read_tiff, read_gem_xml)
+        name, data = prepare_imported_data(data)
+        if name == 'parameter':
+            data = ParameterFile(content=path.read_bytes())
+        return name, data
+
+
+def prepare_imported_data(data):
 
     if isinstance(data, gpd.GeoDataFrame) or isinstance(data, pd.DataFrame):
         # reset existing index to avoid conflicts in index-related computations
@@ -967,6 +1811,9 @@ def import_data(fileinfo: solara.components.file_drop.FileInfo):
                         size_of_best_match = len(layer_attributes)
                         logging.debug('There are extra columns', attributes - layer_attributes)
 
+    if name is None:
+        return None, None
+
     # Internal checking
     if name in ["road edges", "power edges"]:
         if "edge_id" in data.columns:
@@ -978,13 +1825,41 @@ def import_data(fileinfo: solara.components.file_drop.FileInfo):
     # Preprocess
     data = layers.value['layers'][name]['pre_processing'](data, layers.value['layers'][name]['extra_cols'])
 
-    if name == "parameter":
-        data = ParameterFile(content=data_array)
-        
     return (name, data)
+
+
+def update_map_center_from_gdf(data: gpd.GeoDataFrame):
+    if data is None or data.empty or "geometry" not in data.columns:
+        return
+    data_wgs84 = data if data.crs == "EPSG:4326" else data.to_crs("EPSG:4326")
+    centroids = data_wgs84.to_crs("EPSG:3857").centroid.to_crs("EPSG:4326")
+    layers.value["center"].set((centroids.y.mean(), centroids.x.mean()))
+
+
+def set_layer_data(layer_name: str, data, update_center: bool = False):
+    if isinstance(data, gpd.GeoDataFrame):
+        gdf = data.reset_index(drop=True)
+        if gdf.crs is None:
+            gdf = gdf.set_crs("EPSG:4326")
+        layers.value["layers"][layer_name]["data"].set(gdf)
+        layers.value["layers"][layer_name]["df"].set(gdf.drop(columns=["geometry"], errors="ignore"))
+        if update_center:
+            update_map_center_from_gdf(gdf)
+    elif isinstance(data, pd.DataFrame):
+        df = data.reset_index(drop=True)
+        layers.value["layers"][layer_name]["data"].set(df)
+        layers.value["layers"][layer_name]["df"].set(df)
+    else:
+        layers.value["layers"][layer_name]["data"].set(data)
+
+
+def clear_layer_data(layer_name: str):
+    layers.value["layers"][layer_name]["data"].set(None)
+    layers.value["layers"][layer_name]["df"].set(None)
 
 @solara.component
 def FilterPanel():
+    cross_filter_store = solara.use_context(cross_filter_context)
     #print(f'{layers.value["bounds"].value}')
     # nonempty_layers = {name: layer for name, layer in layers.value['layers'].items() if layer['data'].value is not None}
     #with solara.lab.Tabs(background_color="#ebebeb"):
@@ -1061,47 +1936,58 @@ def FilterPanel():
         print(df)
         set_tally_minimal_filter_view(df)
 
-    # Building
-    solara.use_memo(create_building_filter_view, [layers.value['layers']['building']['df'].value])
-    building_filter.value, _ = solara.use_cross_filter(id(building_filter_view), "building_filter")
-    if building_filter_view is not None:
-        with solara.Row(): #spacer
-            solara.Markdown('''<h5 style=""></h5>''') 
-        btn = solara.Button("BUILDING FILTERS")
-        with solara.Column(align="stretch"):
-            with solara.lab.Menu(activator=btn, close_on_content_click=False, style={"width":"300px"}): #"height":"60vh"   
-                solara.CrossFilterReport(building_filter_view)
-                for col, colinfo in lbl_2_str['building'].items():
-                    if colinfo['name'] in building_filter_view.columns:
-                        solara.CrossFilterSelect(building_filter_view, colinfo['name'], multiple=True, max_unique=5000)
-    
-    # Landuse
-    solara.use_memo(create_landuse_filter_view, [layers.value['layers']['landuse']['df'].value])
-    landuse_filter.value, _ = solara.use_cross_filter(id(landuse_filter_view), "landuse_filter")
-    if landuse_filter_view is not None:
-        with solara.Row(): #spacer
-            solara.Markdown('''<h5 style=""></h5>''') 
-        btn = solara.Button("LANDUSE FILTERS")
-        with solara.Column(align="stretch"):
-            with solara.lab.Menu(activator=btn, close_on_content_click=False, style={"width":"300px"}): #"height":"60vh"   
-                solara.CrossFilterReport(landuse_filter_view)
-                for col, colinfo in lbl_2_str['landuse'].items():
-                    if colinfo['name'] in landuse_filter_view.columns:
-                        solara.CrossFilterSelect(landuse_filter_view, colinfo['name'], multiple=True, max_unique=5000)
-    
-    # Tally minimal
-    solara.use_memo(create_tally_minimal_filter_view, [tally_counter.value])
-    tally_filter.value, _ = solara.use_cross_filter(id(tally_minimal_filter_view), "tally_filter")
-    if tally_minimal_filter_view is not None:
-        with solara.Row(): #spacer
-            solara.Markdown('''<h5 style=""></h5>''') 
-        btn = solara.Button("METRIC FILTERS")
-        with solara.Column(align="stretch"):
-            with solara.lab.Menu(activator=btn, close_on_content_click=False, style={"width":"300px"}): #"height":"60vh"   
-                solara.CrossFilterReport(tally_minimal_filter_view)
-                for col, colinfo in lbl_2_str['tally_minimal'].items():
-                    if colinfo['name'] in tally_minimal_filter_view.columns:
-                        solara.CrossFilterSelect(tally_minimal_filter_view, colinfo['name'], multiple=True, max_unique=5000)
+    with solara.Column(classes=["map-filter-panel"], gap="8px"):
+        solara.Markdown("#### Filters")
+
+        solara.use_memo(create_landuse_filter_view, [layers.value['layers']['landuse']['df'].value])
+        landuse_filter.value, set_landuse_cross_filter = solara.use_cross_filter(id(landuse_filter_view), "landuse_filter")
+        solara.use_memo(create_building_filter_view, [layers.value['layers']['building']['df'].value])
+        building_filter.value, set_building_cross_filter = solara.use_cross_filter(id(building_filter_view), "building_filter")
+        solara.use_memo(create_tally_minimal_filter_view, [tally_counter.value])
+        tally_filter.value, set_tally_cross_filter = solara.use_cross_filter(id(tally_minimal_filter_view), "tally_filter")
+        if landuse_filter_view is None and building_filter_view is None and tally_minimal_filter_view is None:
+            solara.Text("Filters become available when analysis results are ready.")
+
+        if landuse_filter_view is not None:
+            btn = solara.Button("LANDUSE FILTERS", classes=["filter-section-button"], style={"width":"100%"})
+            with solara.Column(align="stretch"):
+                with solara.lab.Menu(activator=btn, close_on_content_click=False, style={"width":"320px"}):
+                    with solara.Div(classes=["filter-menu-body"]):
+                        solara.Markdown("**Land Use Filters**")
+                        solara.CrossFilterReport(landuse_filter_view)
+                        for col, colinfo in lbl_2_str['landuse'].items():
+                            if colinfo['name'] in landuse_filter_view.columns:
+                                solara.CrossFilterSelect(landuse_filter_view, colinfo['name'], multiple=True, max_unique=5000)
+
+        if building_filter_view is not None:
+            btn = solara.Button("BUILDING FILTERS", classes=["filter-section-button"], style={"width":"100%"})
+            with solara.Column(align="stretch"):
+                with solara.lab.Menu(activator=btn, close_on_content_click=False, style={"width":"320px"}):
+                    with solara.Div(classes=["filter-menu-body"]):
+                        solara.Markdown("**Building Filters**")
+                        solara.CrossFilterReport(building_filter_view)
+                        for col, colinfo in lbl_2_str['building'].items():
+                            if colinfo['name'] in building_filter_view.columns:
+                                solara.CrossFilterSelect(building_filter_view, colinfo['name'], multiple=True, max_unique=5000)
+
+        if tally_minimal_filter_view is not None:
+            btn = solara.Button("METRIC FILTERS", classes=["filter-section-button"], style={"width":"100%"})
+            with solara.Column(align="stretch"):
+                with solara.lab.Menu(activator=btn, close_on_content_click=False, style={"width":"320px"}):
+                    with solara.Div(classes=["filter-menu-body"]):
+                        solara.Markdown("**Metric Filters**")
+                        solara.CrossFilterReport(tally_minimal_filter_view)
+                        for col, colinfo in lbl_2_str['tally_minimal'].items():
+                            if colinfo['name'] in tally_minimal_filter_view.columns:
+                                solara.CrossFilterSelect(tally_minimal_filter_view, colinfo['name'], multiple=True, max_unique=5000)
+        def reset_filters():
+            for data_key in [id(landuse_filter_view), id(building_filter_view), id(tally_minimal_filter_view)]:
+                if data_key in cross_filter_store.filters:
+                    for key in list(cross_filter_store.filters[data_key].keys()):
+                        cross_filter_store.filters[data_key][key] = None
+            for listener in list(cross_filter_store.listeners):
+                listener()
+        solara.Button("Reset Filters", on_click=reset_filters, text=True, outlined=True, style={"width": "100%"})
 
 @solara.component
 def LayerDisplayer():
@@ -1117,38 +2003,78 @@ def LayerDisplayer():
     def set_selected(s):
         layers.value['selected_layer'].set(s)
 
-    solara.ToggleButtonsSingle(value=selected, on_value=set_selected,
-                               values=nonempty_layer_names)
-    if selected is None and len(nonempty_layer_names) > 0:
-        set_selected(nonempty_layer_names[0])
-    if selected is not None:
+    def render_layer_dataframe(dataframe, card_title=None):
+        with solara.Column(classes=["layer-details-desktop"], style={"width": "100%", "minWidth": "0"}):
+            solara.DataFrame(dataframe, items_per_page=5)
+
+    solara.Style("""
+        .scrollable-tabs {
+            width: 100% !important;
+            max-width: 100vw !important;
+            overflow-x: auto !important;
+            -webkit-overflow-scrolling: touch;
+            padding-bottom: 4px;
+        }
+        .layer-table-wrapper {
+            width: 100% !important;
+            overflow-x: auto !important;
+        }
+        .scrollable-tabs > div {
+            display: inline-flex !important;
+            flex-wrap: nowrap !important;
+        }
+        .layer-details-desktop {
+            width: 100%;
+            max-width: 100%;
+            min-width: 0;
+        }
+        .layer-download-row {
+            width: 100%;
+            flex-wrap: wrap;
+            gap: 8px;
+        }
+        @media (max-width: 600px) {
+            .layer-download-row .v-btn {
+                width: 100% !important;
+            }
+        }
+    """)
+    with solara.Row(classes=["scrollable-tabs"]):
+        solara.ToggleButtonsSingle(value=selected, on_value=set_selected,
+                                   values=nonempty_layer_names)
+    if selected not in nonempty_layers and len(nonempty_layer_names) > 0:
+        selected = nonempty_layer_names[0]
+        set_selected(selected)
+    if selected in nonempty_layers:
         data = nonempty_layers[selected]['data'].value
         if isinstance(data, gpd.GeoDataFrame) or isinstance(data, pd.DataFrame):
             if "geometry" in data.columns:
-                ((ymin,xmin),(ymax,xmax)) = layers.value['bounds'].value
-                df_filtered = data.cx[xmin:xmax,ymin:ymax].drop(columns='geometry')
+                bounds = layers.value['bounds'].value
+                if bounds is None:
+                    df_filtered = data.drop(columns='geometry')
+                else:
+                    ((ymin,xmin),(ymax,xmax)) = bounds
+                    df_filtered = data.cx[xmin:xmax,ymin:ymax].drop(columns='geometry')
                 if df_filtered.empty:
                     df_filtered = data.drop(columns='geometry')
-                solara.DataFrame(df_filtered, items_per_page=5)
+                render_layer_dataframe(df_filtered, card_title=selected)
             else:
                 if selected == "power fragility":
                     PowerFragilityDisplayer(data, items_per_page=5)
                 else:
-                    solara.DataFrame(data, items_per_page=5)
+                    render_layer_dataframe(data, card_title=selected)
             if selected in ["landuse","building","road edges","road nodes","power nodes","power edges","intensity"] :
-                with solara.Row():
-                    file_object = data.to_json()
-                    with solara.FileDownload(file_object, f"{selected}_export.geojson", mime_type="application/geo+json"):
+                with solara.Row(classes=["layer-download-row"]):
+                    with solara.FileDownload(lambda data=data: data.to_json(), f"{selected}_export.geojson", mime_type="application/geo+json"):
                         solara.Button("Download GeoJSON", icon_name="mdi-cloud-download-outline", color="primary")
-                    with solara.FileDownload(data.to_csv(), f"{selected}_export.csv", mime_type="text/csv"):
+                    with solara.FileDownload(lambda data=data: data.to_csv(), f"{selected}_export.csv", mime_type="text/csv"):
                         solara.Button("Download CSV", icon_name="mdi-cloud-download-outline", color="primary")
                 solara.Text("Spacer", style={"visibility": "hidden"})
             elif selected in ['household', 'individual', 'fragility', 'landslide fragility', 'vulnerability', 'power fragility', 'road fragility']:
-                 with solara.Row():
-                    file_object = data.to_json()
-                    with solara.FileDownload(file_object, f"{selected}_export.json", mime_type="application/json"):
+                 with solara.Row(classes=["layer-download-row"]):
+                    with solara.FileDownload(lambda data=data: data.to_json(), f"{selected}_export.json", mime_type="application/json"):
                         solara.Button("Download JSON", icon_name="mdi-cloud-download-outline", color="primary")
-                    with solara.FileDownload(data.to_csv(), f"{selected}_export.csv", mime_type="text/csv"):
+                    with solara.FileDownload(lambda data=data: data.to_csv(), f"{selected}_export.csv", mime_type="text/csv"):
                         solara.Button("Download CSV", icon_name="mdi-cloud-download-outline", color="primary")
                  solara.Text("Spacer", style={"visibility": "hidden"})
         elif isinstance(data, ParameterFile):
@@ -1158,7 +2084,7 @@ def LayerDisplayer():
                 if isinstance(obj, np.ndarray):
                     return obj.tolist()
                 return str(obj)
-            with solara.Row():
+            with solara.Row(classes=["layer-download-row"]):
                 file_object = json.dumps(data, default=default)
                 with solara.FileDownload(file_object, f"{selected}_export.json", mime_type="application/json"):
                     solara.Button("Download JSON", icon_name="mdi-cloud-download-outline", color="primary")
@@ -1169,21 +2095,17 @@ def LayerDisplayer():
                 if isinstance(obj, np.ndarray):
                     return obj.tolist()
                 return str(obj)
-            with solara.Row():
+            with solara.Row(classes=["layer-download-row"]):
                 file_object = json.dumps(data, default=default)
                 with solara.FileDownload(file_object, f"{selected}_export.json", mime_type="application/json"):
                     solara.Button("Download JSON", icon_name="mdi-cloud-download-outline", color="primary")
             solara.Text("Spacer", style={"visibility": "hidden"})
             FragilityDisplayer(data)
 
-metric_update_pending = solara.reactive(False)
-
 @task
 def generate_metrics_local():
-    metric_update_pending.set(True)
     print("Emtering generate_metrics_local")
     metrics = {name: {'value':0, 'max_value':0, 'desc': metric['desc']} for name, metric in layers.value['metrics'].items()}
-
     tally_geo = read_from_session_storage('tally_geo')
     hazard = read_from_session_storage('hazard')
     population_displacement_consensus = read_from_session_storage('population_displacement_consensus')
@@ -1209,7 +2131,6 @@ def generate_metrics_local():
                     metrics[metric_key]['max_value'] = int(round(avg_max))
         
         print('metrics', metrics)
-    metric_update_pending.set(False)
     return metrics
 
 @solara.component
@@ -1223,27 +2144,69 @@ def MetricPanel():
     if generate_metrics_local.finished:
         filtered_metrics = generate_metrics_local.value
 
-
     metric_icons = [metric_icon1,metric_icon2,metric_icon3,metric_icon4,metric_icon5,metric_icon6,metric_icon7,metric_icon8]
-    with solara.Row(justify="center", style="align-items: center; margin-top: -25px; margin-bottom: -25px"):
-        solara.Markdown('''<h2 style="font-weight: bold; margin: 0px; line-height: 1.1">IMPACTS</h2>''')
-        with solara.Link("/docs/metrics"):
-             with solara.Tooltip('Metric definitions. Click for more info.'):
-                solara.Button(icon_name="mdi-help-box", text=True, outlined=False, style={"margin": "0 0 -12px -32px", "padding": "0px"})
-    if metric_update_pending.value:
-        solara.ProgressLinear(metric_update_pending.value)
+    if generate_metrics_local.pending and layers.value['bounds'].value is not None:
+        solara.ProgressLinear(True)
     
-    with solara.v.Row(justify="space-around", style_="margin-top: 0px; padding-top: 0px;"):
+    with solara.v.Row(justify="center", style_="margin-top: 0px; padding-top: 0px;"):
         for (name, metric), icon in zip(filtered_metrics.items(), metric_icons):
-            # Responsive grid: 
-            # cols=6 (Mobile 2/row), sm=4 (Tablet 3/row), md=3 (Small Desktop 4/row)
-            # class_="col-lg-custom-8" (Large Desktop 8/row via custom CSS)
-            with solara.v.Col(cols=6, sm=4, md=3, class_="col-lg-custom-8", style_="padding: 5px;"):
+            # Responsive grid:
+            # cols=6 (Mobile 2/row), sm=4 (Tablet 3/row), md/lg=3 (Desktop 4/row), xl=2 (Wide Desktop 6/row)
+            with solara.v.Col(cols=6, sm=4, md=3, lg=3, xl=2, class_="metric-card-col", style_="padding: 5px;"):
                 MetricWidget(name, metric['desc'], 
                             metric['value'], 
                             metric['max_value'],
                             layers.value['render_count'].value,
                             icon=icon)      
+
+@solara.component
+def DamageStateMetricPanel(layers_state=layers, building_cross_filter=building_filter, render_key=None):
+    _ = render_key
+    bounds_value = layers_state.value['bounds'].value
+    ds_counts, total_visible, available = get_visible_building_damage_state_counts(
+        layers_state,
+        bounds_value,
+        building_cross_filter,
+    )
+    if not available:
+        solara.Info("Damage state metrics become available after an analysis is run and building damage states are generated.")
+        return
+
+    with solara.Div(style={"background": "#fcfdff", "padding": "6px", "border-radius": "8px"}):
+        with solara.v.Row(justify="center", style_="margin-top: 0px; padding-top: 0px;"):
+            for ds, description in DS_METRIC_LABELS.items():
+                with solara.v.Col(cols=6, sm=4, md=4, lg=4, xl=4, class_="damage-state-card-col", style_="padding: 5px;"):
+                    MetricWidget(
+                        f"ds{ds}",
+                        description,
+                        ds_counts[ds],
+                        max(total_visible, 1),
+                        layers_state.value['render_count'].value,
+                    )
+
+@solara.component
+def ImpactMetricsSummary():
+    with solara.Div(style={"display": "inline-flex", "align-items": "center", "gap": "6px"}):
+        solara.Text("Impact Metrics")
+        with solara.Link("https://webapp.tomorrowscities.org/docs/metrics"):
+            with solara.Tooltip("Click for impact metric definitions"):
+                solara.v.Icon(
+                    children=["mdi-help-box"],
+                    style_="font-size: 18px; color: #1f2937; line-height: 1;"
+                )
+
+@solara.component
+def ControlledDetails(summary="Summary", children=[], expand=False, on_expand=None):
+    def on_v_model(v_model):
+        expanded = v_model == 0
+        if on_expand is not None:
+            on_expand(expanded)
+
+    with rv.ExpansionPanels(v_model=0 if expand else None, on_v_model=on_v_model) as main:
+        with rv.ExpansionPanel():
+            rv.ExpansionPanelHeader(children=[summary])
+            rv.ExpansionPanelContent(children=children)
+    return main
 
 @solara.component
 def MetricStatistics():
@@ -1256,94 +2219,604 @@ def MetricStatistics():
     
     # get the metric names from the first measurement
     metric_names = metrics[0].keys()
+    metric_labels = {
+        metric_name: 'Casualties' if metric_name == 'metric8' else metrics[0][metric_name].get('desc', metric_name)
+        for metric_name in metric_names
+    }
+    building_data = layers.value['layers']['building']['data'].value
+
+    def render_metric_table(table_df, first_column_left=False):
+        headers = [escape(str(col)) for col in table_df.columns]
+        rows = []
+        mobile_cards = []
+        for row_index, row in enumerate(table_df.itertuples(index=False), start=1):
+            cells = []
+            card_fields = []
+            card_title = None
+            for idx, value in enumerate(row):
+                align = "left" if first_column_left and idx == 0 else "center"
+                display_value = "" if pd.isna(value) else str(value)
+                cells.append(
+                    f'<td style="text-align:{align};">{escape(display_value)}</td>'
+                )
+                if idx == 0 and first_column_left:
+                    card_title = escape(display_value)
+                    continue
+                card_fields.append(
+                    f'''
+                    <div class="metric-stats-mobile-field">
+                        <div class="metric-stats-mobile-label">{headers[idx]}</div>
+                        <div class="metric-stats-mobile-value">{escape(display_value)}</div>
+                    </div>
+                    '''
+                )
+            rows.append(f"<tr>{''.join(cells)}</tr>")
+            if not card_title:
+                card_title = f"Record {row_index}"
+            mobile_cards.append(
+                f'''
+                <article class="metric-stats-mobile-card">
+                    <div class="metric-stats-mobile-card-title">{card_title}</div>
+                    <div class="metric-stats-mobile-card-body">
+                        {''.join(card_fields)}
+                    </div>
+                </article>
+                '''
+            )
+        header_html = "".join(f"<th>{header}</th>" for header in headers)
+        table_classes = "metric-stats-table"
+        if first_column_left:
+            table_classes += " first-column-left"
+        table_html = f"""
+            <div class="metric-stats-data-view">
+                <div class="{table_classes}">
+                    <table>
+                        <thead>
+                            <tr>{header_html}</tr>
+                        </thead>
+                        <tbody>
+                            {''.join(rows)}
+                        </tbody>
+                    </table>
+                </div>
+                <div class="metric-stats-mobile-list">
+                    {''.join(mobile_cards)}
+                </div>
+            </div>
+        """
+        solara.Markdown(table_html, unsafe_solara_execute=True)
 
     metric_dict = {}
     for metric_name in metric_names:
         metric_values = [m[metric_name]['value'] for m in metrics]
         metric_dict[metric_name] = metric_values
-    df = pd.DataFrame.from_dict(metric_dict)
+    df = pd.DataFrame.from_dict(metric_dict).rename(columns=metric_labels)
     summary = df.describe()
+    if 'std' in summary.index:
+        summary.loc['std'] = summary.loc['std'].fillna(0)
 
-    data = []
+    chart_categories = []
+    chart_values = []
     for metric_name in metric_names:
-        value = [float(summary[metric_name][k]) for k in ['min','25%','50%','75%','max']]
-        data.append({"name":metric_name, "value": value})
+        metric_label = metric_labels[metric_name]
+        chart_categories.append("\n".join(textwrap.wrap(metric_label, width=18)))
+        total_value = sum(float(m[metric_name].get('value', 0)) for m in metrics) / max(len(metrics), 1)
+        chart_values.append(total_value)
+    mobile_chart_categories = ["\n".join(textwrap.wrap(label, width=22)) for label in metric_labels.values()]
 
     options = { 
-        "title": [{"text": 'Impact Metrics of Different Realizations', "left": 'center' },],
-        "tooltip": {
-            "trigger": 'item',
-            "axisPointer": {
-            "type": 'shadow'
+        "backgroundColor": "transparent",
+        "toolbox": {
+            "feature": {
+                "saveAsImage": {
+                    "title": "Save as PNG",
+                    "pixelRatio": 2
+                }
             }
+        },
+        "title": [{
+            "text": 'Total Impact Metrics',
+            "left": 'center',
+            "textStyle": {
+                "fontSize": 16,
+                "fontWeight": 700,
+                "color": "#1f2933"
+            }
+        }],
+        "legend": {
+            "top": 32,
+            "left": "center",
+            "textStyle": {
+                "fontSize": 11,
+                "color": "#3e4c59"
+            }
+        },
+        "tooltip": {
+            "trigger": 'axis',
+            "axisPointer": {
+                "type": 'shadow'
+            }
+        },
+        "grid": {
+            "top": 90,
+            "left": 60,
+            "right": 24,
+            "bottom": 110,
+            "containLabel": True
         },
         "xAxis": {
             "type": 'category',
-            "data": ['metric1', 'metric2', 'metric3', 'metric4','metric5', 'metric6', 'metric7', 'metric8'],
+            "data": chart_categories,
+            "axisLabel": {
+                "interval": 0,
+                "fontSize": 10,
+                "lineHeight": 12,
+                "color": "#3e4c59",
+                "margin": 14
+            },
+            "axisLine": {
+                "lineStyle": {
+                    "color": "#9fb3c8"
+                }
+            },
+            "axisTick": {
+                "alignWithLabel": True
+            }
         },
         "yAxis": {
             "type": 'value',
+            "name": "Value",
+            "nameLocation": "middle",
+            "nameGap": 45,
+            "nameTextStyle": {
+                "fontSize": 11,
+                "fontWeight": 600,
+                "color": "#3e4c59"
+            },
+            "axisLabel": {
+                "fontSize": 10,
+                "color": "#52606d"
+            },
+            "axisLine": {
+                "show": False
+            },
+            "axisTick": {
+                "show": False
+            },
             "splitArea": {
-            "show": True
+                "show": False
+            },
+            "splitLine": {
+                "lineStyle": {
+                    "color": "rgba(15, 23, 42, 0.08)"
+                }
             }
         },
         "series": [
             {
-            "name": 'boxplot',
-            "type": 'boxplot',
-            "itemStyle": {
-                "color": '#b8c5f2'
-            },
-            "data": data
-            },
+                "name": "Total Value",
+                "type": "bar",
+                "data": chart_values,
+                "barMaxWidth": 34,
+                "itemStyle": {"color": "#3b82f6", "borderRadius": [6, 6, 0, 0]},
+                "label": {
+                    "show": True,
+                    "position": "top",
+                    "color": "#1f2933",
+                    "fontSize": 10,
+                    "formatter": "{c}"
+                }
+            }
+        ],
+        "media": [
+            {
+                "query": {"maxWidth": 640},
+                "option": {
+                    "tooltip": {
+                        "trigger": "axis",
+                        "axisPointer": {
+                            "type": "shadow"
+                        }
+                    },
+                    "grid": {
+                        "top": 72,
+                        "left": 18,
+                        "right": 18,
+                        "bottom": 40,
+                        "containLabel": True
+                    },
+                    "xAxis": {
+                        "type": "value",
+                        "name": "Value",
+                        "nameLocation": "middle",
+                        "nameGap": 34,
+                        "nameTextStyle": {
+                            "fontSize": 10,
+                            "fontWeight": 600,
+                            "color": "#3e4c59"
+                        },
+                        "axisLabel": {
+                            "fontSize": 9,
+                            "color": "#52606d"
+                        },
+                        "splitLine": {
+                            "lineStyle": {
+                                "color": "rgba(15, 23, 42, 0.08)"
+                            }
+                        }
+                    },
+                    "yAxis": {
+                        "type": "category",
+                        "data": mobile_chart_categories,
+                        "axisLabel": {
+                            "interval": 0,
+                            "fontSize": 9,
+                            "lineHeight": 11,
+                            "color": "#3e4c59",
+                            "width": 112,
+                            "overflow": "break"
+                        },
+                        "axisTick": {
+                            "show": False
+                        },
+                        "axisLine": {
+                            "lineStyle": {
+                                "color": "#9fb3c8"
+                            }
+                        }
+                    },
+                    "series": [
+                        {
+                            "type": "bar",
+                            "data": chart_values,
+                            "barMaxWidth": 18,
+                            "label": {
+                                "show": True,
+                                "position": "right",
+                                "fontSize": 9,
+                                "color": "#1f2933"
+                            }
+                        }
+                    ]
+                }
+            }
         ]
     }
-    with solara.lab.Tabs():
-        with solara.lab.Tab("Boxplot"):
-            with solara.GridFixed(columns=1):
-                solara.FigureEcharts(option=options, attributes={"style": "height:400%; width:100%"})
-        with solara.lab.Tab("Data"): 
-            solara.DataFrame(df)
-        with solara.lab.Tab("Stats"): 
-            solara.DataFrame(summary.reset_index())
+    stats_df = summary.reset_index().rename(columns={'index': 'Statistic'})
+    ds_avg_dict = {m_name: {ds: 0.0 for ds in [0, 1, 2, 3, 4]} for m_name in metric_names}
+    for m in metrics:
+        for m_name in metric_names:
+            if 'ds_breakdown' in m[m_name]:
+                for ds, count in m[m_name]['ds_breakdown'].items():
+                    ds_avg_dict[m_name][ds] += count / len(metrics)
+
+    ds_labels = {
+        0: 'DS0 (No Damage)',
+        1: 'DS1 (Slight)',
+        2: 'DS2 (Moderate)',
+        3: 'DS3 (Extensive)',
+        4: 'DS4 (Complete)'
+    }
+    ds_records = []
+    for ds in [0, 1, 2, 3, 4]:
+        record = {'Damage State': ds_labels[ds]}
+        for m_name in metric_names:
+            desc = metric_labels[m_name]
+            if 'ds_breakdown' in metrics[0][m_name]:
+                record[desc] = int(round(ds_avg_dict[m_name][ds]))
+            else:
+                record[desc] = 'N/A'
+        ds_records.append(record)
+    ds_df = pd.DataFrame(ds_records)
+    building_ds_counts = {ds: 0 for ds in range(5)}
+    if isinstance(building_data, gpd.GeoDataFrame) and 'ds' in building_data.columns:
+        building_ds_series = pd.to_numeric(building_data['ds'], errors='coerce').dropna().astype(int)
+        building_ds_series = building_ds_series[building_ds_series.isin(range(5))]
+        building_ds_counts.update({int(ds): int(count) for ds, count in building_ds_series.value_counts().to_dict().items()})
+    building_ds_chart_options = build_building_damage_state_chart_options(building_ds_counts)
+
+    selected_metric_tab, set_selected_metric_tab = solara.use_state("Chart")
+    tab_details = {
+        "Chart": ("Boxplot", "Average impact values across simulations"),
+        "Data": ("Data", "Raw simulation output for each metric"),
+        "Stats": ("Stats", "Distribution summary for the current run set"),
+        "DS Breakdown": ("DS Breakdown", "Average damage-state counts by metric"),
+    }
+
+    def render_export(filename, export_df):
+        with solara.Row(justify="start", classes=["metric-stats-toolbar"], style={"margin-bottom": "8px", "width": "100%"}):
+            with solara.FileDownload(data=lambda: export_df.to_csv(index=False), filename=filename, mime_type="text/csv"):
+                solara.Button(
+                    "Export CSV",
+                    icon_name="mdi-cloud-download-outline",
+                    outlined=True,
+                    color="primary",
+                    classes=["metric-stats-download-button"],
+                    style={},
+                )
+
+    solara.Style('''
+        .metric-stats-shell {
+            width: 100%;
+            max-width: 100%;
+            min-width: 0;
+            padding: 0;
+            overflow-x: hidden;
+            box-sizing: border-box;
+        }
+        .metric-stats-tabbar {
+            width: 100% !important;
+            max-width: 100vw !important;
+            overflow-x: auto !important;
+            -webkit-overflow-scrolling: touch;
+            padding-bottom: 4px;
+        }
+        .metric-stats-tabbar > div {
+            display: inline-flex !important;
+            flex-wrap: nowrap !important;
+        }
+        .metric-stats-panel {
+            max-width: 100%;
+            min-width: 0;
+            box-sizing: border-box;
+        }
+        .metric-stats-data-view {
+            width: 100%;
+            max-width: 100%;
+            min-width: 0;
+        }
+        .metric-stats-heading {
+            margin-bottom: 4px;
+        }
+        .metric-stats-heading-title {
+            font-size: 1.05rem;
+            font-weight: 700;
+            color: #0f172a;
+            line-height: 1.3;
+        }
+        .metric-stats-heading-subtitle {
+            font-size: 0.88rem;
+            color: #64748b;
+            line-height: 1.4;
+            margin-top: 2px;
+        }
+        .metric-stats-table {
+            width: 100%;
+            max-width: 100%;
+            overflow-x: auto !important;
+            -webkit-overflow-scrolling: touch;
+            border: 1px solid rgba(148, 163, 184, 0.24);
+            border-radius: 16px;
+            background: #ffffff;
+            box-sizing: border-box;
+        }
+        .metric-stats-table table {
+            width: 100% !important;
+            min-width: 0 !important;
+            border-collapse: collapse;
+            table-layout: fixed;
+        }
+        .metric-stats-table th,
+        .metric-stats-table td {
+            border: 1px solid rgba(148, 163, 184, 0.18);
+            padding: 8px 10px;
+            font-size: 11px;
+            line-height: 1.35;
+            white-space: normal !important;
+            word-break: break-word !important;
+            overflow-wrap: anywhere !important;
+            vertical-align: middle;
+            text-align: center;
+        }
+        .metric-stats-table th {
+            font-weight: 700;
+            text-align: center !important;
+            vertical-align: middle;
+            background: rgba(248, 250, 252, 0.98);
+        }
+        .metric-stats-table th:first-child {
+            text-align: center !important;
+        }
+        .metric-stats-table.first-column-left th:first-child,
+        .metric-stats-table.first-column-left td:first-child {
+            width: 160px !important;
+            min-width: 160px !important;
+        }
+        .metric-stats-table.first-column-left td:first-child {
+            text-align: left !important;
+        }
+        .metric-stats-mobile-list {
+            display: none;
+        }
+        .metric-stats-mobile-card {
+            border: 1px solid rgba(148, 163, 184, 0.22);
+            border-radius: 16px;
+            background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+            padding: 14px;
+            margin-bottom: 12px;
+            box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+        }
+        .metric-stats-mobile-card:last-child {
+            margin-bottom: 0;
+        }
+        .metric-stats-mobile-card-title {
+            font-size: 0.92rem;
+            font-weight: 700;
+            color: #0f172a;
+            margin-bottom: 10px;
+            line-height: 1.3;
+        }
+        .metric-stats-mobile-card-body {
+            display: grid;
+            gap: 10px;
+        }
+        .metric-stats-mobile-field {
+            display: grid;
+            gap: 4px;
+            padding-top: 10px;
+            border-top: 1px solid rgba(148, 163, 184, 0.18);
+        }
+        .metric-stats-mobile-field:first-child {
+            padding-top: 0;
+            border-top: 0;
+        }
+        .metric-stats-mobile-label {
+            font-size: 0.72rem;
+            font-weight: 700;
+            letter-spacing: 0.04em;
+            text-transform: uppercase;
+            color: #64748b;
+        }
+        .metric-stats-mobile-value {
+            font-size: 0.95rem;
+            font-weight: 600;
+            color: #1e293b;
+            line-height: 1.35;
+            word-break: break-word;
+            overflow-wrap: anywhere;
+        }
+        @media (max-width: 960px) {
+            .metric-stats-table table {
+                min-width: 560px !important;
+            }
+        }
+        @media (max-width: 600px) {
+            .metric-stats-heading-title {
+                font-size: 0.98rem;
+            }
+            .metric-stats-heading-subtitle {
+                font-size: 0.82rem;
+            }
+            .metric-stats-toolbar {
+                justify-content: stretch !important;
+            }
+            .metric-stats-download-button,
+            .metric-stats-download-button .v-btn {
+                width: 100% !important;
+            }
+            .metric-stats-table {
+                display: none;
+            }
+            .metric-stats-mobile-list {
+                display: block;
+            }
+        }
+    ''')
+    with solara.Column(classes=["metric-stats-shell"], gap="12px", style={"width": "100%", "padding": "0"}):
+        with solara.Row(classes=["metric-stats-tabbar"], style={"width": "100%", "margin": "0"}):
+            solara.ToggleButtonsSingle(
+                value=selected_metric_tab,
+                on_value=set_selected_metric_tab,
+                values=list(tab_details.keys()),
+                style={"width": "100%"},
+            )
+
+        title, subtitle = tab_details[selected_metric_tab]
+        with solara.Column(classes=["metric-stats-panel"], gap="8px", style={"width": "100%", "minWidth": "0"}):
+            solara.Markdown(
+                f"""
+                <div class="metric-stats-heading">
+                    <div class="metric-stats-heading-title">{escape(title)}</div>
+                    <div class="metric-stats-heading-subtitle">{escape(subtitle)}</div>
+                </div>
+                """,
+                unsafe_solara_execute=True,
+            )
+            if selected_metric_tab == "Chart":
+                with solara.GridFixed(columns=1):
+                    ClientResizeTrigger(
+                        children=solara.FigureEcharts(
+                            option=options,
+                            attributes={"style": "height:clamp(360px, 60vw, 520px); width:100%; min-width:0;"},
+                        ),
+                        trigger_key=f"engine-metric-stats:{selected_metric_tab}:{hash(json.dumps(options, sort_keys=True, default=str))}",
+                    )
+            elif selected_metric_tab == "Data":
+                render_export("Metric_Data.csv", df)
+                render_metric_table(df)
+            elif selected_metric_tab == "Stats":
+                render_export("Metric_Stats.csv", stats_df)
+                render_metric_table(stats_df, first_column_left=True)
+            else:
+                render_export("Metric_DS_Breakdown.csv", ds_df)
+                render_metric_table(ds_df, first_column_left=True)
+
+            solara.Markdown(
+                """
+                <div class="metric-stats-heading" style="margin-top: 16px;">
+                    <div class="metric-stats-heading-title">Building Damage State Distribution</div>
+                    <div class="metric-stats-heading-subtitle">Counts of buildings by damage state for the current scenario.</div>
+                </div>
+                """,
+                unsafe_solara_execute=True,
+            )
+            ClientResizeTrigger(
+                children=solara.FigureEcharts(
+                    option=building_ds_chart_options,
+                    attributes={"style": "height:clamp(300px, 46vw, 420px); width:100%; min-width:0;"},
+                ),
+                trigger_key=f"engine-building-ds-chart:{hash(json.dumps(building_ds_chart_options, sort_keys=True, default=str))}",
+            )
 
 @solara.component
-def MapViewer():
+def MapViewer(map_height_class="map-shell-default"):
     print('rendering mapviewer')
     default_zoom = 14
     zoom, set_zoom = solara.use_state(default_zoom)
-    def create_base_layers():
-        base_layer1 = ipyleaflet.TileLayer.element(url=ipyleaflet.basemaps.OpenStreetMap.Mapnik.build_url(),name="OpenStreetMap",base = True)
-        base_layer2 = ipyleaflet.TileLayer.element(url=ipyleaflet.basemaps.OpenTopoMap.build_url(),name="OpenTopoMap",base = True)
-        base_layer3 = ipyleaflet.TileLayer.element(url=ipyleaflet.basemaps.Esri.WorldStreetMap.build_url(),name="Esri WorldStreetMap",base = True)
-        base_layer4 = ipyleaflet.TileLayer.element(url=ipyleaflet.basemaps.Esri.WorldImagery.build_url(),name="Esri WorldImagery",base = True)        
-        base_layer5 = ipyleaflet.TileLayer.element(url=ipyleaflet.basemaps.CartoDB.Positron.build_url(),name="CartoDB",base = True) 
-        base_layer6 = ipyleaflet.TileLayer.element(url=ipyleaflet.basemaps.CartoDB.DarkMatter.build_url(),name="CartoDB Dark",base = True)                                                                                                                                        
-        return [base_layer2, base_layer3, base_layer4, base_layer5, base_layer6, base_layer1]
+    filters_open, set_filters_open = solara.use_state(False)
+    basemap, set_basemap = solara.use_state(DEFAULT_BASEMAP)
+    layer_cache = solara.use_memo(MapLayerCache, [])
 
-    # create base layers only once
-    base_layers = solara.use_memo(create_base_layers,[])
-    
-    layout = ipywidgets.Layout.element(width='100%', height='55vh')
+    def zoom_to_landuse():
+        l = layers.value['layers']['landuse']['data'].value
+        if l is not None:
+            import math
+            bounds = l.total_bounds
+            minx, miny, maxx, maxy = bounds
+            center_x = (minx + maxx) / 2
+            center_y = (miny + maxy) / 2
+            layers.value['center'].set((center_y, center_x))
+            max_diff = max(maxx - minx, maxy - miny)
+            if max_diff > 0:
+                calculated_zoom = int(math.floor(math.log2(360 / max_diff)))
+                calculated_zoom = max(1, min(calculated_zoom, 18))
+                set_zoom(calculated_zoom)
+    base_layer = solara.use_memo(lambda: create_basemap_layer(basemap), [basemap])
+
+    layout = ipywidgets.Layout.element(width='100%', height='var(--tc-map-height)')
 
     tool1 = ipyleaflet.ZoomControl.element(position='topleft')
     tool2 = ipyleaflet.FullScreenControl.element(position='topleft')    
     tool3 = ipyleaflet.LayersControl.element(position='topright', collapsed=False)
     tool4 = ipyleaflet.ScaleControl.element(position='bottomleft')                                                                                                                                              
+    attribution_control = ipyleaflet.AttributionControl.element(position="bottomright")
+    basemap_control = ipyleaflet.WidgetControl.element(
+        widget=BasemapSelector(value=basemap, on_value=set_basemap), position="topright"
+    )
 
     def cleanup_cache():
         # Clear the map layer cache when the MapViewer is unmounted. 
         # Solara automatically closes the ipyleaflet widgets on unmount, 
         # so if we revisit this page, we don't want to reuse dead widgets.
-        return lambda: layers.value.setdefault('_map_layer_cache', {}).clear()
+        return layer_cache.close
     
     solara.use_effect(cleanup_cache, [])
 
     def create_layers():
-        map_layers = []
-        for l in layers.value['layers'].keys():
-            df = layers.value['layers'][l]['data'].value
+        if layers.value['_data_import_busy'].value:
+            return layer_cache.layers
+        regular_layers = []
+        infrastructure_layers = []
+        priority_layers = []
+        active_names = set()
+        sorted_layers = sorted(
+            layers.value['layers'].items(),
+            key=lambda item: item[1].get('render_order', 0)
+        )
+        for l, layer_config in sorted_layers:
+            df = layer_config['data'].value
             if df is not None and isinstance(df, gpd.GeoDataFrame):
+                active_names.add(l)
                 df_filtered = df
                 if l == 'building':
                     if building_filter.value is not None:
@@ -1360,28 +2833,42 @@ def MapViewer():
                 elif l == 'landuse' and landuse_filter.value is not None:
                     cache_key_parts.append(hash(tuple(landuse_filter.value)))
 
+                if l == 'intensity':
+                    cache_key_parts.extend([layers.value['hazard'].value, layers.value['earthquake_intensity_unit'].value])
                 cache_key = tuple(cache_key_parts)
-                if cache_key not in layers.value.setdefault('_map_layer_cache', {}):
-                    print(f"Creating new layer for {l}, df_filtered size: {len(df_filtered)}")
-                    layers.value['_map_layer_cache'][cache_key] = create_map_layer(df_filtered, l)
-                
-                map_layer = layers.value['_map_layer_cache'][cache_key]
-                map_layers.append(map_layer)
+                map_layer = layer_cache.get(
+                    l, cache_key, df,
+                    lambda df_filtered=df_filtered, name=l: create_map_layer(df_filtered, name),
+                    force=l == 'constraint',
+                )
+                if l in {"road edges", "road nodes", "power edges", "power nodes"}:
+                    infrastructure_layers.append(map_layer)
+                elif l == "constraint":
+                    priority_layers.append(map_layer)
+                else:
+                    regular_layers.append(map_layer)
 
-        return map_layers
+        layer_cache.prune(active_names)
+        layer_cache.layers = regular_layers + infrastructure_layers + priority_layers
+        return layer_cache.layers
 
     map_layers = solara.use_memo(create_layers,
-                    [building_filter.value, landuse_filter.value] + 
-                    [layers.value['render_count'].value])  
+                    [building_filter.value, landuse_filter.value,
+                     layers.value['hazard'].value, layers.value['earthquake_intensity_unit'].value] +
+                    [layers.value['render_count'].value, layers.value['_data_import_busy'].value])
+    # Close old widget trees only after the new map layer list has been rendered.
+    solara.use_effect(layer_cache.release_retired, [map_layers])
 
     def create_legend_control():
+        html_intensity = next((getattr(layer, 'intensity_legend_html', '')
+                               for layer in map_layers if layer.name == 'intensity'), '')
         df_lu = layers.value['layers']['landuse']['data'].value
         df_b = layers.value['layers']['building']['data'].value
         
         has_lu = df_lu is not None and isinstance(df_lu, gpd.GeoDataFrame) and 'luf' in df_lu.columns
         has_b = df_b is not None and isinstance(df_b, gpd.GeoDataFrame) and 'ds' in df_b.columns
         
-        if not has_lu and not has_b:
+        if not has_lu and not has_b and not html_intensity:
             return None
             
         import uuid
@@ -1413,14 +2900,18 @@ def MapViewer():
         #tab2-{uid}:checked ~ .tabs-{uid} .label2-{uid} {{ background: white; border-bottom: 2px solid white; margin-bottom: -1px; }}
         #tab1-{uid}:checked ~ #content1-{uid} {{ display: block; }}
         #tab2-{uid}:checked ~ #content2-{uid} {{ display: block; }}
+        #tab3-{uid}:checked ~ .tabs-{uid} .label3-{uid} {{ background: white; border-bottom: 2px solid white; margin-bottom: -1px; }}
+        #tab3-{uid}:checked ~ #content3-{uid} {{ display: block; }}
         </style>
         <details open style='background: white; padding: 8px; border-radius: 5px; box-shadow: 0 1px 5px rgba(0,0,0,0.4); max-height: 300px; overflow-y: auto; width: 170px;'>
             <summary style='cursor: pointer; font-weight: bold; margin-bottom: 8px; font-size: 13px;'>Map Legend</summary>
-            <input type="radio" name="legend-tab-{uid}" id="tab1-{uid}" class="tab-radio-{uid}" checked>
+            <input type="radio" name="legend-tab-{uid}" id="tab1-{uid}" class="tab-radio-{uid}" {"checked" if has_lu or has_b else ""}>
             <input type="radio" name="legend-tab-{uid}" id="tab2-{uid}" class="tab-radio-{uid}">
+            <input type="radio" name="legend-tab-{uid}" id="tab3-{uid}" class="tab-radio-{uid}" {"checked" if not (has_lu or has_b) else ""}>
             <div class="tabs-{uid}">
-                <label for="tab1-{uid}" class="tab-label-{uid} label1-{uid}">Land Use</label>
-                <label for="tab2-{uid}" class="tab-label-{uid} label2-{uid}">Damage</label>
+                <label for="tab1-{uid}" class="tab-label-{uid} label1-{uid}" style="display:{"block" if has_lu or has_b else "none"}">Land Use</label>
+                <label for="tab2-{uid}" class="tab-label-{uid} label2-{uid}" style="display:{"block" if has_lu or has_b else "none"}">Damage</label>
+                <label for="tab3-{uid}" class="tab-label-{uid} label3-{uid}" style="display:{"block" if html_intensity else "none"}">Intensity</label>
             </div>
             <div id="content1-{uid}" class="tab-content-{uid}">
                 {html_lu}
@@ -1428,37 +2919,73 @@ def MapViewer():
             <div id="content2-{uid}" class="tab-content-{uid}">
                 {html_ds}
             </div>
+            <div id="content3-{uid}" class="tab-content-{uid}">
+                {html_intensity}
+            </div>
         </details>
         """
         
-        legend_widget = ipywidgets.HTML(value=html_content)
+        legend_widget = ipywidgets.HTML.element(value=html_content)
         return ipyleaflet.WidgetControl.element(widget=legend_widget, position='bottomright')
 
     legend_control = solara.use_memo(create_legend_control, [
         layers.value['layers']['landuse']['data'].value,
-        layers.value['layers']['building']['data'].value
+        layers.value['layers']['building']['data'].value,
+        map_layers
     ])
-    controls = [tool1, tool2, tool3, tool4]
+    controls = [tool1, tool2, basemap_control, tool3, tool4, attribution_control]
     if legend_control is not None:
         controls.append(legend_control)
 
-    ipyleaflet.Map.element(
-        zoom=zoom,
-        max_zoom=23,                    
-        on_zoom=set_zoom,
-        on_bounds=layers.value['bounds'].set,
-        center=layers.value['center'].value,
-        on_center=layers.value['center'].set,
-        scroll_wheel_zoom=True,
-        dragging=True,
-        double_click_zoom=True,
-        touch_zoom=True,
-        box_zoom=True,
-        keyboard=True if random.random() > 0.5 else False,
-        layers=base_layers + map_layers,
-        controls = controls,
-        layout = layout
+    with solara.Div(classes=["map-shell", "tc-single-basemap", map_height_class]):
+        ClientLeafletInitialOrderFix(trigger_key=f"{layers.value['render_count'].value}")
+        ClientResizeTrigger(
+            children=ipyleaflet.Map.element(
+                zoom_control=False, attribution_control=False,
+                zoom=zoom,
+                max_zoom=23,                    
+                on_zoom=set_zoom,
+                on_bounds=layers.value['bounds'].set,
+                center=layers.value['center'].value,
+                on_center=layers.value['center'].set,
+                scroll_wheel_zoom=True,
+                dragging=True,
+                double_click_zoom=True,
+                touch_zoom=True,
+                box_zoom=True,
+                keyboard=True if random.random() > 0.5 else False,
+                panes=MAP_PANES,
+                layers=[base_layer] + map_layers,
+                controls = controls,
+                layout = layout
+            ),
+            trigger_key=f"engine-map:{map_height_class}:{layers.value['render_count'].value}:{len(map_layers)}",
         )
+        with solara.Div(classes=["map-filter-overlay"]):
+            with solara.Div(style={"display": "flex", "flex-direction": "column", "gap": "8px", "align-items": "flex-start"}):
+                with solara.Tooltip("Zoom to Land-use Layer"):
+                    solara.Button(
+                        icon_name="mdi-crosshairs-gps",
+                        icon=True,
+                        on_click=zoom_to_landuse,
+                        outlined=True,
+                        classes=["map-filter-toggle"],
+                        style={"width": "32px", "min-width": "32px", "height": "32px", "padding": "0"},
+                        disabled=layers.value['layers']['landuse']['data'].value is None
+                    )
+                with solara.Tooltip("Show filters"):
+                    solara.Button(
+                        icon_name="mdi-filter-variant",
+                        icon=True,
+                        on_click=lambda: set_filters_open(not filters_open),
+                        outlined=True,
+                        classes=["map-filter-toggle"],
+                        style={"width": "32px", "min-width": "32px", "height": "32px", "padding": "0"},
+                    )
+                if filters_open:
+                    with solara.Card(elevation=2, style={"padding": "0", "border-radius": "12px", "background": "rgba(255,255,255,0.98)", "min-width": "260px", "margin-top": "2px", "border": "1px solid rgba(0,0,0,0.08)", "box-shadow": "0 10px 26px rgba(0,0,0,0.16)"}):
+                        with solara.Div(classes=["map-filter-content"]):
+                            FilterPanel()
         
 @solara.component
 def ExecutePanel(): 
@@ -1471,6 +2998,7 @@ def ExecutePanel():
     def on_click():
         set_execute_counter(execute_counter + 1)
         execute_error.set("")
+        save_status.set("")
 
     def on_reset():
         reset_session()
@@ -1737,9 +3265,29 @@ def ExecutePanel():
                     flood_depth_reduction=flood_depth_reduction,
                     damage_curve_suppress_factor=damage_curve_suppress_factor,
                     earthquake_simulation_method=earthquake_simulation_method,
+                    flood_casualty_model=layers.value['flood_casualty_model'].value,
+                    flood_casualty_settings=FloodCasualtySettings(**{
+                        key: layers.value['flood_casualty_' + key].value
+                        for key in FloodCasualtySettings.__dataclass_fields__
+                    }) if layers.value['hazard'].value == 'flood' else None,
                     )
             buildings['ds'] = list(df_bld_hazard['ds'])
             buildings['casualty'] = list(df_bld_hazard['casualty'])
+            for column in ['casualty_expected', 'casualty_probability', 'fatalities_expected',
+                           'injuries_nonfatal_expected', 'people_at_risk_expected', 'casualty_model']:
+                if column in df_bld_hazard:
+                    buildings[column] = list(df_bld_hazard[column])
+                elif column in buildings:
+                    buildings.drop(columns=column, inplace=True)
+            if layers.value['hazard'].value == 'flood':
+                metadata = flood_casualty_metadata(FloodCasualtySettings(**{
+                    key: layers.value['flood_casualty_' + key].value
+                    for key in FloodCasualtySettings.__dataclass_fields__
+                })) if layers.value['flood_casualty_model'].value == FLOOD_CASUALTY_MODEL else {
+                    'model': 'legacy-depth', 'status': 'Uncalibrated legacy comparison',
+                    'definition': 'Combined casualty indicator; severity is not separated',
+                }
+                layers.value['flood_casualty_result_metadata'].set(metadata)
 
             return buildings
 
@@ -1781,6 +3329,9 @@ def ExecutePanel():
             }
 
             for trial in range(1,max_trials+1):
+                # No road/power access flags or damage values from a previous
+                # run/trial may influence the currently selected calculation.
+                reset_analysis_outputs(layers.value)
                 if trial == 1:
                     set_progress_message('Running...')
                 else:
@@ -1882,7 +3433,7 @@ def ExecutePanel():
     result = solara.use_thread(execute_engine, dependencies=[execute_counter], intrusive_cancel=False)
 
     with solara.GridFixed(columns=1):
-        solara.Markdown("#### Infrastructure")
+        solara.Markdown("#### Assets at Risk")
         with solara.Row(justify="left"):
             solara.ToggleButtonsMultiple(value=layers.value['infra'].value, on_value=layers.value['infra'].set, values=["building","power","road"])
         # preserve_edge_directions is only used for graph-based inputs (power and road)
@@ -1910,44 +3461,26 @@ def ExecutePanel():
         MetricParameters()
 
     solara.ProgressLinear(value=False)
-    with solara.Columns([70,30]):
-        with solara.Column():
-            solara.Button("Calculate", on_click=on_click, outlined=True,
-                disabled=execute_btn_disabled)
-        with solara.Column():
-            solara.Button("Reset", on_click=on_reset, outlined=True,
-                disabled=False)
+    with solara.Column(style={"width": "100%", "gap": "8px"}):
+        solara.Button("Calculate", on_click=on_click, outlined=True,
+            disabled=execute_btn_disabled, style={"width": "100%"})
+        solara.Button("Reset", on_click=on_reset, outlined=True,
+            disabled=False, style={"width": "100%"})
+    solara.use_effect(lambda: save_status.set(""), [scenario_name.value])
+
     if storage.value is not None:        
+        solara.InputText(label="Scenario name", value=scenario_name, continuous_update=True)
         if layers.value['tally_is_available'].value and user.value is not None:
-            solara.Button("Save Session",on_click=save_app_state, disabled=False)
+            solara.Checkbox(label="Public Scenario", value=is_public)
+            solara.Button("Save Scenario",on_click=save_app_state, disabled=False)
         else:
-            solara.Button("Save Session", disabled=True)
+            solara.Button("Save Scenario", disabled=True)
         solara.ProgressLinear(save_app_state.pending)
-    PolicyPanel()
-    policies = [p['id'] for _, p in layers.value['policies'].items() if f"{p['description']} ({p['label']})" in layers.value['selected_policies'].value]
-    if len(policies) > 0:
-        with solara.Column(gap="30px"):
-            # if at least one of the policies is selected
-            if bool(set({1,2,4,6,8}).intersection(set(policies))):
-                with solara.Tooltip('Effects policies 1,2,4,6,8. Code-level upgrade of residential buildings (percentage increase in median value of the CDF default: 0.2)'):
-                    solara.InputFloat(label='cdf_median_increase_in_percent',  value=layers.value['cdf_median_increase_in_percent'],
-                                    continuous_update=True)
-            if bool(set({1,2,3,6}).intersection(set(policies))):
-                with solara.Tooltip('Effects policies 1,2,3,6. Before interpolation, water depth assigned to building will be decreased default: 20 cm'):
-                    solara.InputFloat(label='flood_depth_reduction',  value=layers.value['flood_depth_reduction'],
-                                    continuous_update=True)
-            if bool(set({4}).intersection(set(policies))):
-                with solara.Tooltip('Effects policies 4. Increasing water-depth threshold for culverts'):
-                    solara.InputFloat(label='threshold_increase_culvert_water_height',  value=layers.value['threshold_increase_culvert_water_height'],
-                                    continuous_update=True)
-            if bool(set({4}).intersection(set(policies))):
-                with solara.Tooltip('Effects policies 4. Increasing water-depth threshold for roads'):
-                    solara.InputFloat(label='threshold_increase_road_water_height',  value=layers.value['threshold_increase_road_water_height'],
-                                    continuous_update=True)
-            if bool(set({8,9}).intersection(set(policies))):
-                with solara.Tooltip('Effects policies 8, 9. Suppress damage curves via multiplying this factor'):
-                    solara.InputFloat(label='damage_curve_suppress_factor',  value=layers.value['damage_curve_suppress_factor'],
-                                    continuous_update=True)
+        if save_status.value == "success":
+            solara.Success("Scenario saved successfully!")
+        elif save_status.value.startswith("error:"):
+            err_msg = save_status.value[len("error:"):].strip()
+            solara.Error(f"Failed to save scenario: {err_msg}")
     # The statements in this block are passed several times during thread execution
     # The statements in this block are passed several times during thread execution
     # if result.error is not None:
@@ -1969,12 +3502,6 @@ def ExecutePanel():
         set_execute_btn_disabled(False)
         solara.ProgressLinear(value=False)
         
-@solara.component
-def PolicyPanel():
-    all_policies = [f"{p['description']} ({p['label']})" for _, p in layers.value['policies'].items()]
-    with solara.Row():
-        solara.SelectMultiple("Policies", layers.value['selected_policies'].value, all_policies, on_value=layers.value['selected_policies'].set, dense=False, style={"width": "35vh", "height": "auto"})
-
 @solara.component
 def MapInfo():
     print(f'{layers.value["bounds"].value}')
@@ -2016,17 +3543,23 @@ def MapInfo():
 @solara.component
 def ImportDataZone1():
     def s3_file_open(p):
-        filename='aws.tmp'
-        with tempfile.TemporaryDirectory() as temp_dir:
-            filepath = os.path.join(temp_dir,filename)
-            storage.value.get_client().download_file(storage.value.bucket_name, str(p)[1:], filepath)
-            with open(filepath, 'rb') as fileObj:
-                fileContent = fileObj.read()
-                file_info = solara.components.file_drop.FileInfo(name=os.path.basename(p),
-                                                                size=len(fileContent),
-                                                                data=fileContent)
-                set_fileinfo([file_info])
-            os.unlink(os.path.join(temp_dir, filename))
+        # Queue the source only. Download/parse in the same cancellable worker
+        # as local uploads, without blocking the UI or retaining large bytes.
+        set_fileinfo(cloud_import_sources(storage.value, [p]))
+
+    def s3_folder_open(paths):
+        set_fileinfo(cloud_import_sources(storage.value, paths, folder_batch=True))
+
+    def s3_files_drop(paths):
+        if layers.value['_data_import_busy'].value:
+            notify_warning('Please wait for the current import to finish.')
+            return
+        try:
+            paths = validate_cloud_drop_paths(paths)
+        except ValueError as exc:
+            notify_error(str(exc))
+            return
+        s3_folder_open(paths)
 
 
     def local_file_open(p):
@@ -2039,6 +3572,8 @@ def ImportDataZone1():
 
     total_progress, set_total_progress = solara.use_state(-1)
     fileinfo, set_fileinfo = solara.use_state(None)
+    cloud_open, set_cloud_open = solara.use_state(False)
+    import_lock = solara.use_memo(threading.Lock, [])
     result, set_result = solara.use_state(solara.Result(True))
 
     generate_message, set_generate_message = solara.use_state("")
@@ -2050,43 +3585,102 @@ def ImportDataZone1():
         set_generate_counter(generate_counter + 1)
         generate_error.set("")
 
-    def load():
+    def load(cancel):
         if fileinfo is not None:
-            unrecognized_file_exists = False
-            # try not to trigger render inside loop
-            updated_center = None
-            for f in fileinfo:
-                print(f'processing file {f["name"]}')
-                name, data = import_data(f)
-                if name is not None and data is not None:
-                    if isinstance(data, gpd.GeoDataFrame):
-                        data = data.set_crs("epsg:4326",allow_override=True)
-                        layers.value['layers'][name]['df'].set(data.drop(columns=['geometry']))
-                        layers.value['layers'][name]['data'].set(data)
-                        # centroids in geometric coordinates (3857: Pseuod-Mercator in meters)
-                        # Geographic --> geometric --> calculate centroid --> geographic
-                        centroids = data.to_crs('epsg:3857').centroid.to_crs('epsg:4326')
-                        #centroids = data.centroid
-                        center_y = centroids.y.mean()
-                        center_x = centroids.x.mean()
-                        updated_center = (center_y, center_x)
-                    elif isinstance(data, pd.DataFrame):
-                        layers.value['layers'][name]['df'].set(data)
-                        layers.value['layers'][name]['data'].set(data)
-                    elif isinstance(data, ParameterFile):
-                        layers.value['layers'][name]['data'].set(data)
-                    elif isinstance(data, dict):
-                        layers.value['layers'][name]['data'].set(data)
-                else:
-                    unrecognized_file_exists = True
-            if updated_center:
-                layers.value['center'].set(updated_center)
-            layers.value['render_count'].set(layers.value['render_count'].value + 1)
+            # A replaced/cancelled import must not publish into a newer session.
+            generation = reset_counter.value
+            app_state = layers.value
+            busy = app_state['_data_import_busy']
+            with import_lock:
+                if cancel.is_set() or generation != reset_counter.value:
+                    return 'cancelled'
+                busy.set(True)
+                try:
+                    return load_files(cancel, generation, app_state)
+                finally:
+                    busy.set(False)
+        return 'empty'
 
-            if unrecognized_file_exists:
-                return "error"
-            return "success"
-        return "empty"
+    def load_files(cancel, generation, app_state):
+        unrecognized_file_exists = False
+        folder_batch = any(f.get('cloud_folder_batch', False) for f in fileinfo)
+        layer_sources = {}
+        pending = []
+        updated_center = None
+        for f in fileinfo:
+            if cancel.is_set() or generation != reset_counter.value:
+                return 'cancelled'
+            started = time.monotonic()
+            try:
+                if 'cloud_path' in f:
+                    with staged_cloud_upload(f['cloud_storage'], f['cloud_path'],
+                            cancelled=lambda: cancel.is_set() or generation != reset_counter.value) as downloaded:
+                        name, data = import_data(downloaded)
+                else:
+                    name, data = import_data(f)
+            except Exception as exc:
+                if cancel.is_set() or generation != reset_counter.value:
+                    return 'cancelled'
+                logging.exception('Failed to import %s', f['name'])
+                notify_error(f"{f['name']}: {exc}")
+                unrecognized_file_exists = True
+                continue
+            finally:
+                # Sample/cloud callers may provide bytes. Retain only the
+                # filename after processing, not another copy of the dataset.
+                f['data'] = None
+            logging.info('Imported %s into %s in %.2fs (%s rows)',
+                         f['name'], name, time.monotonic() - started,
+                         len(data) if isinstance(data, pd.DataFrame) else '-')
+            if name is None or data is None:
+                notify_error(f"{f['name']}: no supported layer schema was found.")
+                unrecognized_file_exists = True
+                continue
+            if folder_batch and name in layer_sources:
+                notify_error(f"Files were not loaded: {layer_sources[name]} and {f['name']} both contain "
+                             f"the '{name}' layer. Keep one file per layer in the folder, or load files individually.")
+                return 'error'
+            layer_sources[name] = f['name']
+            pending.append((name, data))
+
+        if cancel.is_set() or generation != reset_counter.value:
+            return 'cancelled'
+        if folder_batch and unrecognized_file_exists:
+            notify_error('Files were not loaded because some inputs could not be imported. '
+                         'See the file errors and retry; existing inputs are preserved.')
+            return 'error'
+        # Publish the completed batch together, after all browser reads.
+        # Map previews are deferred while _data_import_busy is true.
+        for name, data in pending:
+            if name is not None and data is not None:
+                if isinstance(data, gpd.GeoDataFrame):
+                    data = data.set_crs("epsg:4326",allow_override=True)
+                    app_state['layers'][name]['df'].set(data.drop(columns=['geometry']))
+                    app_state['layers'][name]['data'].set(data)
+                    # centroids in geometric coordinates (3857: Pseuod-Mercator in meters)
+                    # Geographic --> geometric --> calculate centroid --> geographic
+                    centroids = data.to_crs('epsg:3857').centroid.to_crs('epsg:4326')
+                    #centroids = data.centroid
+                    center_y = centroids.y.mean()
+                    center_x = centroids.x.mean()
+                    updated_center = (center_y, center_x)
+                elif isinstance(data, pd.DataFrame):
+                    app_state['layers'][name]['df'].set(data)
+                    app_state['layers'][name]['data'].set(data)
+                elif isinstance(data, ParameterFile):
+                    app_state['layers'][name]['data'].set(data)
+                elif isinstance(data, dict):
+                    app_state['layers'][name]['data'].set(data)
+            else:
+                unrecognized_file_exists = True
+        if updated_center:
+            app_state['center'].set(updated_center)
+        app_state['render_count'].set(app_state['render_count'].value + 1)
+        store_info_to_session()
+
+        if unrecognized_file_exists:
+            return "error"
+        return "success"
     
     def is_ready_to_generate():
         if layers.value['layers']['parameter']['data'].value is not None and \
@@ -2133,6 +3727,30 @@ def ImportDataZone1():
         
     def on_clear():
         reset_session()
+
+    def load_sample_scenario():
+        try:
+            sample_dir = EXPOSURE_DATA_ASSET_DIR / "sample_scenario_input"
+            sample_files = [
+                "1_landuse.geojson",
+                "2_building.geojson",
+                "3_household.xlsx",
+                "4_individual.xlsx",
+                "5_flood_vulnerability_dummy.xlsx",
+                "6_intensity_dummy.geojson",
+            ]
+            loaded_files = []
+            for filename in sample_files:
+                path = sample_dir / filename
+                loaded_files.append({
+                    "name": path.name,
+                    "data": path.read_bytes(),
+                    "size": path.stat().st_size,
+                })
+            set_fileinfo(loaded_files)
+            notify_success("Sample scenario input loaded.")
+        except Exception as exc:
+            notify_error(f"Failed to load sample scenario input: {exc}")
     
     result = solara.use_thread(load, dependencies=[fileinfo], intrusive_cancel=False)
     generate_result = solara.use_thread(generate, dependencies=[generate_counter], intrusive_cancel=False)
@@ -2154,26 +3772,27 @@ def ImportDataZone1():
                         ''')
         FileDropMultiple(on_total_progress=progress,
                 on_file=on_file_deneme, 
-                lazy=False,
+                on_cloud_files=s3_files_drop if not layers.value['_data_import_busy'].value else None,
+                lazy=True,
                 label='Drop files here or click to browse',
                 uid=str(reset_counter.value))
                 
         #with solara.Column():
         def sample_data():
-            with solara.Column() as main:
-                solara.Markdown('''You can also choose sample data from our AWS S3 repository. 
-                                Double click to load data into the platform.
-                            ''')   
-                print("..............",storage.value)
-                S3FileBrowser(storage.value, "tcdse", can_select=True, on_file_open=s3_file_open, start_directory='/datastore')
+            with solara.Column(style={"width": "100%", "padding": "0", "gap": "0", "background": "transparent"}) as main:
+                S3FileBrowser(storage.value, can_select=True, on_file_open=s3_file_open,
+                              start_directory='/datastore', directory_first=True,
+                              on_files_open=s3_folder_open, loading=layers.value['_data_import_busy'].value)
             return main
         
         if storage.value is not None:        
-            solara.Details(
-            summary="Upload Data from Cloud",
-            children=[sample_data()],
-            expand=False
+            ControlledDetails(
+                summary="Upload Data from Cloud",
+                children=[sample_data()] if cloud_open else [],
+                expand=cloud_open,
+                on_expand=set_cloud_open,
             )
+        solara.Button("Load Sample Scenario", on_click=load_sample_scenario, outlined=True, style={"width": "100%"})
         
         with solara.Row(style={"width": "100%"}):
             solara.Button("Clear", on_click=on_clear, text=True, outlined=True, style={"width": "100%"})
@@ -2186,7 +3805,7 @@ def ImportDataZone1():
             if result.value == "success":
                 solara.Success("Data is successfully loaded and ready for analysis.")
             elif result.value == "error":
-                solara.Text("Unrecognized file")
+                solara.Text("Some files could not be loaded. See notifications for details.")
             else:
                 solara.Text("Spacer", style={'visibility':'hidden'})
             solara.ProgressLinear(value=False)
@@ -2202,191 +3821,588 @@ def ImportDataZone1():
 
 @solara.component
 def ImportDataZone2():
-    def local_file_open(p):
-        with open(p, 'rb') as fileObj:
-            fileContent = fileObj.read()
-            file_info = solara.components.file_drop.FileInfo(name=os.path.basename(p), 
-                                                             size=len(fileContent),
-                                                             data=fileContent)
-            set_fileinfo([file_info])
-
-    total_progress, set_total_progress = solara.use_state(-1)
-    fileinfo, set_fileinfo = solara.use_state(None)
-    result, set_result = solara.use_state(solara.Result(True))
-
-    generate_message, set_generate_message = solara.use_state("")
+    generation_mode, set_generation_mode = solara.use_state("Expert")
+    basic_country, set_basic_country = solara.use_state("Kenya")
+    parameter_fileinfo, set_parameter_fileinfo = solara.use_state(None)
+    landuse_fileinfo, set_landuse_fileinfo = solara.use_state(None)
+    landuse_file_name, set_landuse_file_name = solara.use_state("")
+    parameter_file_name, set_parameter_file_name = solara.use_state("")
+    constraint_file_names, set_constraint_file_names = solara.use_state([])
     generate_counter, set_generate_counter = solara.use_state(0)
-    generate_btn_disabled, set_generate_btn_disabled = solara.use_state(False)
-    generate_error = solara.reactive("")
+    osm_counter, set_osm_counter = solara.use_state(0)
+    basic_table_df, set_basic_table_df = solara.use_state(None)
+    basic_page, set_basic_page = solara.use_state(0)
+    basic_page_size = 8
+
+    def handle_reset():
+        set_generation_mode("Expert")
+        set_basic_country("Kenya")
+        set_parameter_fileinfo(None)
+        set_landuse_fileinfo(None)
+        set_landuse_file_name("")
+        set_parameter_file_name("")
+        set_constraint_file_names([])
+        set_generate_counter(0)
+        set_osm_counter(0)
+        set_basic_table_df(None)
+        set_basic_page(0)
+    solara.use_effect(handle_reset, [reset_counter.value])
+
+    def sync_basic_mode_state():
+        landuse_gdf = layers.value["layers"]["landuse"]["data"].value
+        if generation_mode == "Basic" and landuse_gdf is not None:
+            if basic_table_df is None or len(basic_table_df) != len(landuse_gdf):
+                set_basic_table_df(create_basic_mapping_table(landuse_gdf))
+                set_basic_page(0)
+        elif generation_mode != "Basic" and basic_table_df is not None:
+            set_basic_table_df(None)
+            set_basic_page(0)
+
+    solara.use_effect(sync_basic_mode_state, [generation_mode, landuse_file_name, layers.value["render_count"].value])
+
+    def load_constraint_bytes(files):
+        constraint_gdf = read_multiple_geospatial_bytes(files)
+        if constraint_gdf is None or constraint_gdf.empty:
+            clear_layer_data("constraint")
+            set_constraint_file_names([])
+            notify_warning("No valid constraint features were found in the uploaded files.")
+            return
+        set_constraint_file_names([fileinfo["name"] for fileinfo in files])
+        set_layer_data("constraint", constraint_gdf)
+        layers.value["render_count"].set(layers.value["render_count"].value + 1)
+        notify_success("Constraint layer loaded.")
+
+    def update_basic_table(column_name, row_index, value):
+        if basic_table_df is None:
+            return
+        updated = basic_table_df.copy()
+        updated.at[row_index, column_name] = value
+        updated = normalize_basic_mapping_table(updated)
+        set_basic_table_df(updated)
+
+    def sync_basic_landuse_preview():
+        if generation_mode != "Basic" or basic_table_df is None:
+            return
+        landuse_gdf = layers.value["layers"]["landuse"]["data"].value
+        if landuse_gdf is None or len(landuse_gdf) != len(basic_table_df):
+            return
+
+        preview_gdf = landuse_gdf.copy()
+        if "mapped_luf" in basic_table_df.columns:
+            preview_luf = basic_table_df["mapped_luf"].where(
+                basic_table_df["mapped_luf"] != BASIC_LUF_PLACEHOLDER,
+                preview_gdf["luf"] if "luf" in preview_gdf.columns else ""
+            )
+            preview_gdf["luf"] = preview_luf.values
+        if "mapped_avgincome" in basic_table_df.columns:
+            preview_income = basic_table_df["mapped_avgincome"].where(
+                basic_table_df["mapped_avgincome"] != BASIC_INCOME_PLACEHOLDER,
+                preview_gdf["avgincome"] if "avgincome" in preview_gdf.columns else ""
+            )
+            preview_gdf["avgincome"] = preview_income.values
+
+        set_layer_data("landuse", preview_gdf, update_center=False)
+        layers.value["render_count"].set(layers.value["render_count"].value + 1)
+
+    solara.use_effect(sync_basic_landuse_preview, [generation_mode, basic_table_df])
+
+    def load_sample_expert():
+        try:
+            parameter_path = EXPOSURE_DATA_ASSET_DIR / "sample_input_expert_mode" / "sample_distribution_file.xlsx"
+            landuse_path = EXPOSURE_DATA_ASSET_DIR / "sample_input_expert_mode" / "sample_landuse_file.geojson"
+            constraint_paths = [
+                EXPOSURE_DATA_ASSET_DIR / "sample_input_expert_mode" / "exclusion_lines.geojson",
+                EXPOSURE_DATA_ASSET_DIR / "sample_input_expert_mode" / "exclusion_points.geojson",
+                EXPOSURE_DATA_ASSET_DIR / "sample_input_expert_mode" / "exclusion_polygons.geojson",
+            ]
+
+            parameter_bytes = parameter_path.read_bytes()
+            landuse_bytes = landuse_path.read_bytes()
+            constraint_files = [{"name": path.name, "data": path.read_bytes()} for path in constraint_paths]
+
+            set_generation_mode("Expert")
+            parameter_file = {"name": parameter_path.name, "data": parameter_bytes}
+            landuse_file = {"name": landuse_path.name, "data": landuse_bytes}
+            set_parameter_fileinfo(parameter_file)
+            set_parameter_file_name(parameter_path.name)
+            set_layer_data("parameter", ParameterFile(content=parameter_bytes))
+            on_landuse_file(landuse_file)
+            load_constraint_bytes(constraint_files)
+            notify_success("Expert sample input loaded.")
+        except Exception as exc:
+            notify_error(f"Failed to load Expert sample input: {exc}")
+
+    def load_sample_basic():
+        try:
+            landuse_path = EXPOSURE_DATA_ASSET_DIR / "sample_input_basic_mode" / "sample_landuse_file_basic.geojson"
+            constraint_paths = [
+                EXPOSURE_DATA_ASSET_DIR / "sample_input_basic_mode" / "exclusion_lines.geojson",
+                EXPOSURE_DATA_ASSET_DIR / "sample_input_basic_mode" / "exclusion_points.geojson",
+                EXPOSURE_DATA_ASSET_DIR / "sample_input_basic_mode" / "exclusion_polygons.geojson",
+            ]
+
+            landuse_bytes = landuse_path.read_bytes()
+            constraint_files = [{"name": path.name, "data": path.read_bytes()} for path in constraint_paths]
+
+            set_generation_mode("Basic")
+            set_basic_country("Kenya")
+            set_parameter_fileinfo(None)
+            set_parameter_file_name("")
+            clear_layer_data("parameter")
+            on_landuse_file({"name": landuse_path.name, "data": landuse_bytes})
+            load_constraint_bytes(constraint_files)
+            notify_success("Basic sample input loaded.")
+        except Exception as exc:
+            notify_error(f"Failed to load Basic sample input: {exc}")
+
+    def on_parameter_file(fileinfo):
+        try:
+            parameter_data = fileinfo["data"]
+            set_parameter_fileinfo(fileinfo)
+            set_parameter_file_name(fileinfo["name"])
+            set_layer_data("parameter", ParameterFile(content=parameter_data))
+            notify_success("Parameter file loaded.")
+        except Exception as exc:
+            clear_layer_data("parameter")
+            notify_error(f"Failed to read parameter file: {exc}")
+
+    def on_landuse_file(fileinfo):
+        try:
+            landuse_gdf = read_geospatial_bytes(fileinfo["name"], fileinfo["data"])
+            set_landuse_fileinfo(fileinfo)
+            set_landuse_file_name(fileinfo["name"])
+            set_layer_data("landuse", landuse_gdf, update_center=True)
+            if generation_mode == "Basic":
+                set_basic_table_df(create_basic_mapping_table(landuse_gdf))
+                set_basic_page(0)
+            else:
+                set_basic_table_df(None)
+                set_basic_page(0)
+            layers.value["render_count"].set(layers.value["render_count"].value + 1)
+            notify_success("Land-use layer loaded.")
+        except Exception as exc:
+            clear_layer_data("landuse")
+            set_landuse_fileinfo(None)
+            set_landuse_file_name("")
+            notify_error(f"Failed to read land-use layer: {exc}")
+
+    def on_constraint_files(files):
+        try:
+            load_constraint_bytes(files)
+        except Exception as exc:
+            clear_layer_data("constraint")
+            set_constraint_file_names([])
+            notify_error(f"Failed to read constraint layers: {exc}")
 
     def on_generate():
         set_generate_counter(generate_counter + 1)
-        generate_error.set("")
 
-    def load():
-        if fileinfo is not None:
-            unrecognized_file_exists = False
-            # try not to trigger render inside loop
-            updated_center = None
-            for f in fileinfo:
-                print(f'processing file {f["name"]}')
-                name, data = import_data(f)
-                if name is not None and data is not None:
-                    if isinstance(data, gpd.GeoDataFrame):
-                        data = data.set_crs("epsg:4326",allow_override=True)
-                        layers.value['layers'][name]['df'].set(data.drop(columns=['geometry']))
-                        layers.value['layers'][name]['data'].set(data)
-                        # centroids in geometric coordinates (3857: Pseuod-Mercator in meters)
-                        # Geographic --> geometric --> calculate centroid --> geographic
-                        centroids = data.to_crs('epsg:3857').centroid.to_crs('epsg:4326')
-                        #centroids = data.centroid
-                        center_y = centroids.y.mean()
-                        center_x = centroids.x.mean()
-                        updated_center = (center_y, center_x)
-                    elif isinstance(data, pd.DataFrame):
-                        layers.value['layers'][name]['df'].set(data)
-                        layers.value['layers'][name]['data'].set(data)
-                    elif isinstance(data, ParameterFile):
-                        layers.value['layers'][name]['data'].set(data)
-                    elif isinstance(data, dict):
-                        layers.value['layers'][name]['data'].set(data)
-                else:
-                    unrecognized_file_exists = True
-            if updated_center:
-                layers.value['center'].set(updated_center)
-            layers.value['render_count'].set(layers.value['render_count'].value + 1)
-
-            if unrecognized_file_exists:
-                return "error"
-            return "success"
-        return "empty"
-    
-    def is_ready_to_generate():
-        if layers.value['layers']['parameter']['data'].value is not None and \
-           layers.value['layers']['landuse']['data'].value is not None:
-            return True
-        return False
-
-    def handle_reset():
-        set_fileinfo(None)
-        set_total_progress(-1)
-        set_generate_message("")
-        set_generate_counter(0)
-    solara.use_effect(handle_reset, [reset_counter.value])
+    def on_fetch_osm():
+        set_osm_counter(osm_counter + 1)
 
     def generate():
-        if generate_counter > 0 :
-            set_generate_message('Generating exposure...')
-            print('Generating exposure...')
-            parameter_file = layers.value['layers']['parameter']['data'].value 
-            land_use_file = layers.value['layers']['landuse']['data'].value 
-            seed = layers.value['seed'].value
-            building, household, individual = generate_exposure(parameter_file, land_use_file,
-                                                                population_calculate=False, seed=seed)
+        if generate_counter <= 0:
+            return None
+        if landuse_fileinfo is None:
+            raise ValueError("Upload a land-use layer before generating data.")
 
-            for name, data in zip(['building','household','individual'],[building, household, individual]):
-                data = layers.value['layers'][name]['pre_processing'](data, layers.value['layers'][name]['extra_cols'])
-                print('hkaya',name)
-                #print(data)
-                layers.value['layers'][name]['data'].set(data)
-                if  "geometry" in list(data.columns):
-                    center = (data.geometry.centroid.y.mean(), data.geometry.centroid.x.mean())
-                    layers.value['center'].set(center)
-            set_generate_message(config.get('data_generation_complete_message',
-                                            'Building/household/individual layers are ready! You can now upload hazard and vulnerability data.'))
-            layers.value['render_count'].value += 1
-
-    def progress(x):
-        set_total_progress(x)
-
-    def on_file_deneme(f):
-        set_fileinfo(f)
-        
-    def open_file_dialog():
-        print('entered open file dialog...')    
-    
-    result = solara.use_thread(load, dependencies=[fileinfo], intrusive_cancel=False)
-    generate_result = solara.use_thread(generate, dependencies=[generate_counter], intrusive_cancel=False)
-
-    # with solara.Row(justify="center"):
-       # solara.ToggleButtonsSingle(value=layers.value['data_import_method'].value, 
-                               # on_value=layers.value['data_import_method'].set, 
-                               # values=["drag&drop","s3"], 
-                               # style={"align-items": "center"})                                           
-        
-    with solara.Column(style={"width":"100%"}):          
-        solara.Markdown('''<div style="text-align: justify">
-                        First, upload parameter file and land use, then click generate to produce building, household, individual layers. You can download and extract our <a href="https://github.com/TomorrowsCities/tomorrowscities/raw/main/tomorrowcities/public/data_gen_sample_dataset.zip?download=">Sample Exposure Dataset</a> to your local drive and upload to the platform via drag & drop.
-                        </div>
-                        ''')
-                        
-        FileDropMultiple(on_total_progress=progress,
-            on_file=on_file_deneme, 
-            lazy=False,
-            label='Drop files here or click to browse',
-            uid=str(reset_counter.value))
-        solara.Text("Spacer", style={"visibility": "hidden"})
-            
-        with solara.Row():
-            solara.InputInt(label='Random seed',value=layers.value['seed'])
-            solara.Button("Generate", on_click=on_generate, outlined=True,
-                disabled=generate_btn_disabled)
-
-    if total_progress > -1 and total_progress < 100:
-        solara.Text(f"Uploading {total_progress}%")
-        solara.ProgressLinear(value=total_progress)
-    else:
-        if result.state == solara.ResultState.FINISHED:
-            if result.value == "success":
-                solara.Success("Data is successfully loaded and ready for analysis.")
-            elif result.value == "error":
-                solara.Text("Unrecognized file")
-            else:
-                solara.Text("Spacer", style={'visibility':'hidden'})
-            solara.ProgressLinear(value=False)
-        elif result.state == solara.ResultState.INITIAL:
-            solara.Text("Spacer", style={'visibility':'hidden'})
-            solara.ProgressLinear(value=False)
-        elif result.state == solara.ResultState.ERROR:
-            solara.Text(f'{result.error}')
-            solara.ProgressLinear(value=False)
+        if generation_mode == "Basic":
+            if basic_table_df is None:
+                raise ValueError("Basic Mode mapping table is not ready yet.")
+            parameter_source = BASIC_MODE_CONFIG[basic_country]["file"]
+            landuse_gdf = prepare_basic_landuse(
+                landuse_fileinfo["name"],
+                landuse_fileinfo["data"],
+                basic_country,
+                basic_table_df,
+            )
+            set_layer_data("landuse", landuse_gdf, update_center=True)
         else:
-            solara.Text("Please wait...")
-            solara.ProgressLinear(value=True)
+            if parameter_fileinfo is None:
+                raise ValueError("Upload a parameter file before generating data.")
+            parameter_source = read_excel_bytes(parameter_fileinfo["data"])
+            landuse_gdf = layers.value["layers"]["landuse"]["data"].value
+            if landuse_gdf is None:
+                raise ValueError("Upload a land-use layer before generating data.")
 
-    if generate_result.error is not None:
-        generate_error.set(generate_error.value + str(generate_result.error))
+        clear_log_buffer()
+        set_log_sink(lambda level, message: {
+            "info": notify_info,
+            "warning": notify_warning,
+            "error": notify_error,
+        }.get(level, notify_info)(message))
+        try:
+            final, household, individual = process_generated_exposure(
+                parameter_source,
+                landuse_gdf,
+                layers.value["layers"]["constraint"]["data"].value,
+                seed=layers.value["seed"].value,
+            )
+        finally:
+            set_log_sink(None)
 
-    if generate_error.value != "":
-        solara.Text(f'{generate_error}', style={"color":"red"})
-    else:
-        solara.Text("Spacer", style={"visibility": "hidden", "height": "0.5px"})
+        for name, data in zip(["building", "household", "individual"], [final, household, individual]):
+            prepared = layers.value["layers"][name]["pre_processing"](data, layers.value["layers"][name]["extra_cols"])
+            set_layer_data(name, prepared, update_center=(name == "building"))
+
+        layers.value["render_count"].set(layers.value["render_count"].value + 1)
+        return config.get(
+            "data_generation_complete_message",
+            "Building, household, and individual layers are ready for analysis.",
+        )
+
+    def fetch_and_merge_osm():
+        if osm_counter <= 0:
+            return None
+        landuse_gdf = layers.value["layers"]["landuse"]["data"].value
+        if landuse_gdf is None:
+            raise ValueError("Load a land-use layer before fetching OSM buildings and roads.")
+
+        osm_constraints = fetch_osm_constraints(landuse_gdf)
+        if osm_constraints.empty:
+            return 0
+
+        merged_constraints = merge_constraints(
+            layers.value["layers"]["constraint"]["data"].value,
+            osm_constraints,
+        )
+        set_layer_data("constraint", merged_constraints)
+        layers.value["render_count"].set(layers.value["render_count"].value + 1)
+        return len(osm_constraints)
+
+    generate_result = solara.use_thread(generate, dependencies=[generate_counter], intrusive_cancel=False)
+    osm_result = solara.use_thread(fetch_and_merge_osm, dependencies=[osm_counter], intrusive_cancel=False)
+
+    ready_to_generate = (
+        landuse_fileinfo is not None and
+        ((generation_mode == "Expert" and parameter_fileinfo is not None) or (generation_mode == "Basic" and basic_table_df is not None))
+    )
+    page_count = max(1, int(np.ceil(len(basic_table_df) / basic_page_size))) if basic_table_df is not None and len(basic_table_df) > 0 else 1
+
+    def handle_generate_notifications():
+        if generate_counter <= 0:
+            return
+        if generate_result.state in [solara.ResultState.RUNNING, solara.ResultState.WAITING]:
+            notify_info("Generating exposure...")
+        elif generate_result.state == solara.ResultState.FINISHED and generate_result.value is not None:
+            notify_success(generate_result.value)
+        elif generate_result.state == solara.ResultState.ERROR and generate_result.error is not None:
+            notify_error(str(generate_result.error))
+
+    def handle_osm_notifications():
+        if osm_counter <= 0:
+            return
+        if osm_result.state in [solara.ResultState.RUNNING, solara.ResultState.WAITING]:
+            notify_info("Fetching OSM buildings and roads...")
+        elif osm_result.state == solara.ResultState.FINISHED:
+            if osm_result.value == 0:
+                notify_warning("No OSM building or road geometries were found inside the loaded land-use extent.")
+            elif osm_result.value is not None:
+                notify_success(f"Added {osm_result.value} OSM geometries to the constraint layer.")
+        elif osm_result.state == solara.ResultState.ERROR and osm_result.error is not None:
+            notify_error(str(osm_result.error))
+
+    solara.use_effect(handle_generate_notifications, [generate_counter, generate_result.state])
+    solara.use_effect(handle_osm_notifications, [osm_counter, osm_result.state])
+
+    with solara.Column(classes=["generate-data-panel"], style={"width": "100%", "max-width": "100%", "overflow-x": "hidden", "padding": "0 15px", "box-sizing": "border-box"}):
+        solara.Markdown(
+            """
+            <div style="text-align: justify">
+            Switch between Expert and Basic generation modes to produce building, household, and individual data directly inside Engine.
+            You can optionally add exclusion or alignment layers, then enrich them with OSM buildings and roads before generation.
+            </div>
+            """
+        )
+
+        solara.ToggleButtonsSingle(
+            value=generation_mode,
+            on_value=set_generation_mode,
+            values=["Expert", "Basic"],
+            style={"width": "100%"},
+        )
+
+        with solara.Column(classes=["generate-data-actions"], style={"width": "100%", "max-width": "100%", "gap": "8px"}):
+            if generation_mode == "Expert":
+                solara.Button(
+                    "Load Sample Input",
+                    on_click=load_sample_expert,
+                    outlined=True,
+                    classes=["generate-data-action-button"],
+                    style={"width": "100%"},
+                )
+                with solara.FileDownload(
+                    (EXPOSURE_DATA_ASSET_DIR / "sample_input_expert_mode" / "sample_input_expert_mode.zip").read_bytes(),
+                    "sample_input_expert_mode.zip",
+                    mime_type="application/zip",
+                ):
+                    solara.Button(
+                        "Download Sample Input",
+                        outlined=True,
+                        classes=["generate-data-action-button"],
+                        style={"width": "100%"},
+                    )
+            else:
+                solara.Button(
+                    "Load Sample Input",
+                    on_click=load_sample_basic,
+                    outlined=True,
+                    classes=["generate-data-action-button"],
+                    style={"width": "100%"},
+                )
+                with solara.FileDownload(
+                    (EXPOSURE_DATA_ASSET_DIR / "sample_input_basic_mode" / "sample_input_basic_mode.zip").read_bytes(),
+                    "sample_input_basic_mode.zip",
+                    mime_type="application/zip",
+                ):
+                    solara.Button(
+                        "Download Sample Input",
+                        outlined=True,
+                        classes=["generate-data-action-button"],
+                        style={"width": "100%"},
+                    )
+
+        if generation_mode == "Expert":
+            solara.Markdown("**Parameter File (.xlsx)**")
+            FileDrop(
+                on_file=on_parameter_file,
+                lazy=False,
+                label="Drop parameter file here or click to browse",
+                uid=f"parameter-{reset_counter.value}",
+            )
+            if parameter_file_name:
+                solara.Text(f"Loaded: {parameter_file_name}")
+        else:
+            catalogue_preview = get_basic_catalogue_preview(basic_country)
+            catalogue_path = catalogue_preview["path"]
+            solara.Select(
+                label="Country Distribution",
+                value=basic_country,
+                values=list(BASIC_MODE_CONFIG.keys()),
+                on_value=set_basic_country,
+            )
+            with solara.Details(summary=f"{basic_country} Distribution Catalogue", expand=False):
+                with solara.Card(
+                    subtitle="Review the default country assumptions before generating data",
+                    elevation=1,
+                    style={
+                        "width": "100%",
+                        "border": "1px solid rgba(15, 23, 42, 0.08)",
+                        "border-radius": "14px",
+                        "background": "linear-gradient(135deg, #fffaf1 0%, #ffffff 55%, #eef6ff 100%)",
+                    },
+                ):
+                    solara.Markdown(
+                        "Download the catalogue to inspect the predefined distribution tables used by Basic Mode. "
+                        "This helps you understand how land use, income, and exposure assumptions reflect the selected country context."
+                    )
+                    with solara.Row(gap="12px", style={"flexWrap": "wrap", "margin": "8px 0 4px 0"}):
+                        with solara.Card(title="Workbook", elevation=0, style={"minWidth": "160px", "background": "rgba(255,255,255,0.88)"}):
+                            solara.Text(catalogue_path.name, style={"font-weight": "700"})
+                        with solara.Card(title="Sheets", elevation=0, style={"minWidth": "120px", "background": "rgba(255,255,255,0.88)"}):
+                            solara.Text(str(len(catalogue_preview["sheet_names"])), style={"font-weight": "700"})
+                        with solara.Card(title="File Size", elevation=0, style={"minWidth": "120px", "background": "rgba(255,255,255,0.88)"}):
+                            solara.Text(catalogue_preview["size_label"], style={"font-weight": "700"})
+                    with solara.Row(gap="12px", style={"flexWrap": "wrap", "marginTop": "8px"}):
+                        with solara.FileDownload(
+                            catalogue_path.read_bytes(),
+                            catalogue_path.name,
+                            mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        ):
+                            solara.Button(
+                                "Download Catalogue",
+                                outlined=True,
+                                classes=["generate-data-action-button"],
+                            )
+            with solara.Details(summary="Density Capacity Information", expand=False):
+                with solara.Card(
+                    elevation=1,
+                    style={
+                        "width": "100%",
+                        "border": "1px solid rgba(15, 23, 42, 0.08)",
+                        "border-radius": "14px",
+                        "background": "linear-gradient(180deg, #ffffff 0%, #f8fbff 100%)",
+                    },
+                ):
+                    JustifiedMarkdown(
+                        "The **densityCap** setting represents the notional residential carrying capacity of built-up urban fabric in persons per hectare. "
+                        "It should therefore be interpreted as a modeling cap for developed residential land, not as a direct reproduction of citywide average density."
+                    )
+                    JustifiedMarkdown(
+                        "The calibration starts from the GHSL Degree of Urbanisation framework, which provides a consistent global baseline for comparison. "
+                        "In that framework, an urban centre begins at approximately **1,500 people/km²** or **15 people/hectare**. "
+                        "That threshold is a useful lower reference for the least intense urban fabric classes, but the values used here are intentionally higher because the model is designed to represent the capacity of already urbanised residential fabric rather than the minimum threshold for defining an urban area."
+                    )
+                    solara.Markdown("**Default densityCap values across all available country catalogues**")
+                    solara.Markdown(
+                        "Values below are expressed in **people per hectare** for the five residential urban fabric intensity classes."
+                    )
+                    solara.DataFrame(get_density_cap_table(), items_per_page=10)
+                    JustifiedMarkdown(
+                        "Across the country profiles, the series have been differentiated to reflect broad contrasts in settlement structure, metropolitan concentration, and the prevalence of compact or informal urban development."
+                    )
+                    JustifiedMarkdown(
+                        "**Kenya** is anchored to the Nairobi context, but citywide averages alone would understate the pressure found in dense informal settlements. "
+                        "Very high local densities have been reported in parts of informal Nairobi, while low-density, higher-income neighbourhoods can be far less compact. "
+                        "For that reason, a **220 people/ha** cap for continuous urban fabric was selected as a high but still nationally transferable value, without applying extreme slum-level density to the full country context."
+                    )
+                    JustifiedMarkdown(
+                        "**Tanzania** is benchmarked primarily against Dar es Salaam, the country's principal urban density reference point. "
+                        "Reported metropolitan averages remain moderate at city scale, but much denser neighbourhood conditions are expected within the urban fabric itself. "
+                        "The proposed series is therefore slightly below Kenya, while still reflecting the dynamics of fast-growing East African urbanisation."
+                    )
+                    JustifiedMarkdown(
+                        "**Bangladesh** warrants the highest values in the set. "
+                        "Even at large administrative scale, population density is high, and Dhaka-level urban estimates rise sharply further when measured in compact built-up areas. "
+                        "A **450 people/ha** cap for continuous urban fabric is therefore intended to preserve the capacity of very dense metropolitan environments such as Dhaka and Chattogram."
+                    )
+                    JustifiedMarkdown(
+                        "**Nepal** is shaped primarily by the Kathmandu Valley context. "
+                        "National density is much lower and the country's geography is highly fragmented, but the capital region remains substantially more compact than most of the national territory. "
+                        "The resulting profile stays well below Bangladesh while remaining close to Kenya, with a slightly more compact urban pattern overall."
+                    )
+                    JustifiedMarkdown(
+                        "**Brazil** is highly urbanised and includes a large population living in favelas and other dense urban communities. "
+                        "That supports a comparatively strong capacity in the continuous and dense classes. "
+                        "At the same time, Brazilian cities are not generally as compact as Bangladesh's largest metropolitan fabrics, so the continuous cap is held at **260 people/ha** rather than pushed toward the highest tier."
+                    )
+                    JustifiedMarkdown(
+                        "**Canada** combines very low national average density with downtown districts that can still reach substantial urban intensity. "
+                        "This justifies a moderate cap of **180 people/ha** for continuous fabric, followed by a relatively steep decline toward the lower-density classes to better match the broader settlement pattern."
+                    )
+                    JustifiedMarkdown(
+                        "**United Kingdom** uses London as an important reference, but the wider national urban fabric is generally more continuous than Canada's. "
+                        "Accordingly, the UK profile remains somewhat more even across the lower classes, while still staying below the densest South Asian cases."
+                    )
+            solara.Info("Basic Mode uses predefined distribution catalogues. Upload land-use data and complete the mapping table below.")
+
+        solara.Markdown("**Land-Use Layer (.geojson, .zip, .rar, .kml, .gpkg)**")
+        FileDrop(
+            on_file=on_landuse_file,
+            lazy=False,
+            label="Drop land-use layer here or click to browse",
+            uid=f"landuse-{reset_counter.value}",
+        )
+        if landuse_file_name:
+            solara.Text(f"Loaded: {landuse_file_name}")
+
+        solara.Markdown("**Constraint Layers (optional)**")
+        FileDropMultiple(
+            on_file=on_constraint_files,
+            lazy=False,
+            label="Drop exclusion/alignment layers here or click to browse",
+            uid=f"constraint-{reset_counter.value}",
+        )
+        if constraint_file_names:
+            solara.Text(f"Loaded: {', '.join(constraint_file_names)}")
+
+        with solara.Column(classes=["generate-data-actions"], style={"width": "100%", "max-width": "100%", "gap": "8px"}):
+            solara.Button(
+                "Add OSM Buildings/Roads",
+                on_click=on_fetch_osm,
+                outlined=True,
+                disabled=layers.value["layers"]["landuse"]["data"].value is None,
+                classes=["generate-data-action-button"],
+                style={"width": "100%"},
+            )
+            solara.Button(
+                "Generate",
+                on_click=on_generate,
+                outlined=True,
+                disabled=not ready_to_generate,
+                classes=["generate-data-action-button"],
+                style={"width": "100%"},
+            )
+            solara.Button(
+                "Clear",
+                on_click=reset_session,
+                text=True,
+                outlined=True,
+                classes=["generate-data-action-button"],
+                style={"width": "100%"},
+            )
+
+        if generation_mode == "Basic" and basic_table_df is not None:
+            solara.Markdown("**Land Use Configuration Table**")
+            solara.Markdown(
+                f"Detected **{len(basic_table_df)}** polygons in **{landuse_file_name}**. "
+                "Enter `mapped_luf`, `mapped_avgincome`, `mapped_population`, and `mapped_setback` values."
+            )
+            solara.Markdown(
+                f"`{BASIC_LUF_PLACEHOLDER}` ve `{BASIC_INCOME_PLACEHOLDER}` placeholder olarak kalmamalı."
+            )
+            solara.Markdown(
+                "Allowed `mapped_avgincome` values: "
+                + ", ".join(INCOME_OPTIONS)
+            )
+            with solara.Details(summary="Allowed Land Use Types", expand=False):
+                for idx, label in enumerate(URBAN_ATLAS_CLASSES, start=1):
+                    solara.Markdown(f"{idx}. {label}")
+
+            start = basic_page * basic_page_size
+            end = min(start + basic_page_size, len(basic_table_df))
+            with solara.Row(style={"width": "100%", "flex-wrap": "wrap"}):
+                solara.Button("Previous", on_click=lambda: set_basic_page(max(0, basic_page - 1)), disabled=basic_page == 0, text=True)
+                solara.Text(f"Rows {start + 1}-{end} of {len(basic_table_df)}")
+                solara.Button("Next", on_click=lambda: set_basic_page(min(page_count - 1, basic_page + 1)), disabled=basic_page >= page_count - 1, text=True)
+
+            current_rows = basic_table_df.iloc[start:end]
+            for row_index, row in current_rows.iterrows():
+                with solara.Card(title=f"Polygon {row_index + 1}", elevation=1, classes=["generate-data-card"], style={"width": "100%", "max-width": "100%", "box-sizing": "border-box"}):
+                    preview_cols = [col for col in basic_table_df.columns if col not in ["mapped_luf", "mapped_avgincome", "mapped_population", "mapped_setback"]][:4]
+                    if preview_cols:
+                        preview_parts = [f"{col}: {row[col]}" for col in preview_cols]
+                        solara.Markdown(" | ".join(preview_parts))
+                    with solara.GridFixed(columns=2):
+                        solara.Select(
+                            label="mapped_luf",
+                            value=str(row["mapped_luf"]),
+                            values=[BASIC_LUF_PLACEHOLDER] + URBAN_ATLAS_CLASSES,
+                            on_value=lambda value, idx=row_index: update_basic_table("mapped_luf", idx, value),
+                        )
+                        solara.Select(
+                            label="mapped_avgincome",
+                            value=str(row["mapped_avgincome"]),
+                            values=[BASIC_INCOME_PLACEHOLDER] + INCOME_OPTIONS,
+                            on_value=lambda value, idx=row_index: update_basic_table("mapped_avgincome", idx, value),
+                        )
+                        solara.InputFloat(
+                            label="mapped_population",
+                            value=float(row["mapped_population"]),
+                            on_value=lambda value, idx=row_index: update_basic_table("mapped_population", idx, value),
+                        )
+                        solara.InputFloat(
+                            label="mapped_setback",
+                            value=float(row["mapped_setback"]),
+                            on_value=lambda value, idx=row_index: update_basic_table("mapped_setback", idx, value),
+                        )
+
+    if osm_result.state in [solara.ResultState.RUNNING, solara.ResultState.WAITING]:
+        solara.ProgressLinear(value=True)
+    elif osm_result.state in [solara.ResultState.FINISHED, solara.ResultState.ERROR]:
+        solara.ProgressLinear(value=False)
 
     if generate_result.state in [solara.ResultState.RUNNING, solara.ResultState.WAITING]:
-        set_generate_btn_disabled(True)
-        solara.Text(generate_message)
         solara.ProgressLinear(value=True)
-    elif generate_result.state == solara.ResultState.FINISHED and generate_message != "":
-        solara.Success(generate_message)
-        set_generate_btn_disabled(not is_ready_to_generate())
-        solara.ProgressLinear(value=False)
-    else:
-        #solara.Text("Spacer", style={"visibility": "hidden"})
-        set_generate_btn_disabled(not is_ready_to_generate())
+    elif generate_result.state in [solara.ResultState.FINISHED, solara.ResultState.ERROR]:
         solara.ProgressLinear(value=False)
 
 @solara.component
 def EngineSidebarContent():
-    with solara.lab.Tabs(grow=True, align="center"):
+    with solara.lab.Tabs(value=selected_tab.value, on_value=selected_tab.set, grow=True, align="center"):
         with solara.lab.Tab("DATA IMPORT"):
             solara.Details(
                 summary="Upload Data",
                 children=[ImportDataZone1()],
-                expand=True
+                expand=False
+            )
+            solara.Details(
+                summary="Generate Data",
+                children=[ImportDataZone2()],
+                expand=False
             )
         with solara.lab.Tab("SETTINGS"):
             ExecutePanel()
-            FilterPanel()
         with solara.lab.Tab("MAP INFO"):
             MapInfo()
 
@@ -2413,21 +4429,54 @@ def WebApp():
         with solara.Column(classes=["d-none", "d-md-block"]):
              EngineSidebarContent()
 
+    impact_metrics_open, set_impact_metrics_open = solara.use_state(True)
+    damage_state_metrics_open, set_damage_state_metrics_open = solara.use_state(False)
+    metric_statistics_open, set_metric_statistics_open = solara.use_state(False)
+    layer_details_open, set_layer_details_open = solara.use_state(False)
+    data_tables_open, set_data_tables_open = solara.use_state(False)
+
+    if impact_metrics_open:
+        map_height_class = "map-shell-impact-open"
+    elif not any([damage_state_metrics_open, metric_statistics_open, layer_details_open, data_tables_open]):
+        map_height_class = "map-shell-all-closed"
+    else:
+        map_height_class = "map-shell-default"
+
+    NotificationCenter()
+
     # LayerController()
-    MapViewer()
-    with solara.Row(justify="center"):
-        MetricPanel()
-    #LayerDisplayer()
-    solara.Details(
-        summary="Metric Statistics",
-        children=[MetricStatistics()],
-        expand=False
+    MapViewer(map_height_class=map_height_class)
+    ControlledDetails(
+        summary=ImpactMetricsSummary(),
+        children=[MetricPanel()],
+        expand=impact_metrics_open,
+        on_expand=set_impact_metrics_open,
     )
-    solara.Details(
+    ControlledDetails(
+        summary="Damage State Metrics",
+        children=[DamageStateMetricPanel(layers_state=layers, building_cross_filter=building_filter, render_key=layers.value['render_count'].value)],
+        expand=damage_state_metrics_open,
+        on_expand=set_damage_state_metrics_open,
+    )
+    #LayerDisplayer()
+    ControlledDetails(
+        summary="Metric Statistics",
+        children=[MetricStatistics()] if metric_statistics_open else [],
+        expand=metric_statistics_open,
+        on_expand=set_metric_statistics_open,
+    )
+    ControlledDetails(
         summary="Layer Details",
-        children=[LayerDisplayer()],
-        expand=False
-    )    
+        children=[LayerDisplayer()] if layer_details_open else [],
+        expand=layer_details_open,
+        on_expand=set_layer_details_open,
+    )
+    ControlledDetails(
+        summary="Data Tables & Charts",
+        children=[GeneratedDataTablesCharts()] if data_tables_open else [],
+        expand=data_tables_open,
+        on_expand=set_data_tables_open,
+    )
     solara.Text("Spacer", style={"visibility": "hidden"})
 
     with ConfirmationDialog(
@@ -2441,6 +4490,10 @@ def WebApp():
 @solara.component
 def Page(name: Optional[str] = None, page: int = 0, page_size=100):
     css = """
+    .v-menu__content {
+        z-index: 2000 !important;
+    }
+
     .v-application {
         line-height: 1;
     }
@@ -2458,6 +4511,86 @@ def Page(name: Optional[str] = None, page: int = 0, page_size=100):
         z-index: 1;
     }
 
+    .map-shell {
+        --tc-map-height: 52vh;
+        position: relative;
+        width: 100%;
+        isolation: isolate;
+        overflow: hidden;
+    }
+
+    .map-shell.map-shell-all-closed {
+        --tc-map-height: 74vh;
+    }
+
+    .map-shell.map-shell-impact-open {
+        --tc-map-height: 52vh;
+    }
+
+    .map-filter-overlay {
+        position: absolute;
+        top: 130px;
+        left: 14px;
+        z-index: 20;
+        width: auto;
+        max-width: calc(100% - 20px);
+        pointer-events: auto;
+    }
+
+    .map-filter-content {
+        max-height: 38vh;
+        overflow-y: auto;
+        padding-top: 8px;
+        padding-right: 4px;
+    }
+
+    .map-filter-toggle,
+    .map-filter-toggle:hover {
+        width: 32px !important;
+        min-width: 32px !important;
+        height: 32px !important;
+        line-height: 32px !important;
+        padding: 0 !important;
+        border-radius: 2px !important;
+        background-color: var(--jp-layout-color1) !important;
+        color: var(--jp-ui-font-color1) !important;
+        border-width: calc(var(--jp-border-width) + 1px) !important;
+        border-color: var(--jp-border-color1) !important;
+        position: relative !important;
+    }
+
+    .map-filter-toggle.v-btn--disabled {
+        opacity: 0.55 !important;
+        pointer-events: none !important;
+        background-color: var(--jp-layout-color1) !important;
+        color: var(--jp-ui-font-color1) !important;
+        border-color: var(--jp-border-color1) !important;
+    }
+
+    .map-filter-panel h4 {
+        margin: 0 0 4px 0;
+        font-size: 14px;
+        line-height: 1.2;
+    }
+
+    .map-filter-panel .filter-section-button,
+    .map-filter-panel .filter-section-button .v-btn {
+        width: 100% !important;
+        justify-content: flex-start !important;
+        text-align: left !important;
+        border-radius: 8px !important;
+        font-weight: 700 !important;
+        letter-spacing: 0.02em;
+    }
+
+    .filter-menu-body {
+        background: linear-gradient(180deg, rgba(255,255,255,1) 0%, rgba(248,250,252,1) 100%);
+        border: 1px solid rgba(31,42,51,0.08);
+        border-radius: 10px;
+        padding: 10px;
+        box-shadow: inset 0 1px 0 rgba(255,255,255,0.7);
+    }
+
     .v-tabs-bar {
         height: 36px;
     }
@@ -2466,7 +4599,68 @@ def Page(name: Optional[str] = None, page: int = 0, page_size=100):
         overflow: auto;
     }
 
+    .generate-data-panel {
+        width: 100% !important;
+        max-width: 100% !important;
+        min-width: 0 !important;
+        overflow-x: hidden !important;
+        box-sizing: border-box !important;
+    }
+
+    .generate-data-panel .v-input,
+    .generate-data-panel .v-select,
+    .generate-data-panel .v-text-field,
+    .generate-data-panel .v-btn-toggle,
+    .generate-data-panel .v-card,
+    .generate-data-panel .widget-image,
+    .generate-data-panel .lm-Widget {
+        max-width: 100% !important;
+        min-width: 0 !important;
+        box-sizing: border-box !important;
+    }
+
+    .generate-data-panel .v-card__text,
+    .generate-data-panel .v-card__title,
+    .generate-data-panel .v-card__subtitle {
+        white-space: normal !important;
+        word-break: break-word !important;
+    }
+
+    .generate-data-panel .v-application .row,
+    .generate-data-panel .row,
+    .generate-data-panel .widget-grid,
+    .generate-data-panel .generate-data-grid {
+        max-width: 100% !important;
+        min-width: 0 !important;
+    }
+
+    .generate-data-actions {
+        width: 100% !important;
+        max-width: 100% !important;
+    }
+
+    .generate-data-action-button,
+    .generate-data-action-button .v-btn {
+        width: 100% !important;
+        max-width: 100% !important;
+    }
+
+    .generate-data-panel .v-btn-toggle {
+        width: 100% !important;
+        display: flex !important;
+    }
+
+    .generate-data-panel .v-btn-toggle .v-btn {
+        flex: 1 1 50% !important;
+        max-width: 50% !important;
+    }
+
     @media (max-width: 960px) {
+        .map-shell,
+        .map-shell.map-shell-all-closed,
+        .map-shell.map-shell-impact-open {
+            --tc-map-height: 55vh;
+        }
         .v-app-bar__nav-icon {
             display: none !important;
         }
