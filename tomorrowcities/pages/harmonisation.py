@@ -359,81 +359,144 @@ def Page():
             set_output(result); set_audit(changes); set_flags(review); set_stage(4)
 
     stages = ["Upload", "Profile", "Map fields", "Review & harmonise", "Export"]
-    with solara.Column(gap="16px", style={"max-width": "1440px", "margin": "0 auto", "padding": "8px 12px 28px"}):
+    missing_cells = int(df.isna().sum().sum()) if df is not None else 0
+    duplicate_rows = int(df.duplicated().sum()) if df is not None else 0
+    issue_count = len(flags) + duplicate_rows
+    if package_df is not None and df is None:
+        dataset_label = filename
+    else:
+        dataset_label = filename or "No dataset loaded"
+
+    with solara.Column(gap="12px", style={"width": "100%", "max-width": "1800px", "margin": "0 auto", "padding": "12px 16px 28px"}):
+        # Compact page header
         with solara.Row(style={"align-items": "center", "justify-content": "space-between", "flex-wrap": "wrap"}):
             with solara.Column(gap="2px"):
-                solara.Markdown("# TCDSE Harmoniser")
-                solara.Markdown("A guided workspace for socio-economic, climate, infrastructure and GIS data.")
-            solara.Button("New dataset", icon_name="mdi-refresh", on_click=reset, outlined=True)
-        with solara.Row(style={"gap": "6px", "flex-wrap": "wrap"}):
-            for i, label in enumerate(stages, 1):
-                mark = "✓ " if stage > i else ("● " if stage == i else "")
-                solara.Button(f"{mark}{i}. {label}", text=True, outlined=(stage == i),
-                              disabled=(i > 2 and df is None), on_click=lambda n=i: set_stage(n),
-                              style={"border-radius": "22px", "text-transform": "none"})
-        with solara.ColumnsResponsive(12, small=12, medium=8, large=8):
-            with solara.Column(gap="12px"):
+                solara.Markdown("# TCDSE Data Harmonisation Copilot")
+                solara.Markdown("An AI-guided workspace for preparing trusted spatial data for TCDSE Gold.")
+            solara.Button("New session", icon_name="mdi-plus", on_click=reset, outlined=True)
+
+        # The three work areas intentionally use flexible widths so they
+        # collapse naturally on tablets and mobile screens.
+        with solara.Row(style={"display": "flex", "align-items": "stretch", "gap": "14px", "flex-wrap": "wrap", "width": "100%"}):
+            # LEFT: source datasets and workflow
+            with solara.Column(gap="10px", style={"flex": "1 1 245px", "min-width": "235px", "max-width": "310px"}):
                 with solara.Card():
-                    solara.Markdown("## 1. Add your data")
-                    solara.Markdown("**Supported now:** CSV, TSV, delimited TXT, XLSX, JSON, JSON Lines and GeoJSON. **Upload limit:** 25 MB. Data stays in session memory.")
-                    FileDrop(label="Drop a file here, or click to browse", on_file=on_file, lazy=False, uid="tcdse-harmoniser-upload-v2")
-                    if notice: solara.Success(notice)
-                    if error: solara.Error(error)
-                    solara.Markdown("**Planned adapters:** SQLite table discovery; Access .mdb; read-only SQL Server/PostgreSQL; ArcGIS layer extraction from .mpk/.mpkx. These database and GIS capabilities are not yet fully enabled.")
+                    solara.Markdown("### 1. Dataset workspace")
+                    solara.Markdown("**Bronze source**")
+                    FileDrop(label="Drop spatial data here or browse", on_file=on_file, lazy=False, uid="tcdse-harmoniser-upload-v3")
+                    if notice:
+                        solara.Success(notice)
+                    if error:
+                        solara.Error(error)
+                    solara.Markdown("**Current dataset**")
+                    solara.Markdown(f"`{dataset_label}`")
+                    if df is not None:
+                        solara.Markdown(f"{len(df):,} records · {len(df.columns)} fields")
+                    elif package_df is not None:
+                        solara.Markdown(f"{len(package_df):,} package entries")
+                    else:
+                        solara.Muted("No dataset loaded yet.")
+                    solara.Markdown("Supported tabular formats: CSV, TSV, TXT, XLSX, JSON, JSONL and GeoJSON. Upload limit: 25 MB.")
+                    solara.Markdown("GIS geodatabase and ArcGIS package extraction are separate pending adapters.")
+
+                with solara.Card():
+                    solara.Markdown("### 2. Harmonisation journey")
+                    for i, label in enumerate(stages, 1):
+                        mark = "✓" if stage > i else ("●" if stage == i else "○")
+                        solara.Button(
+                            f"{mark}  {i}. {label}",
+                            text=True, block=True, outlined=(stage == i),
+                            disabled=(i > 2 and df is None),
+                            on_click=lambda n=i: set_stage(n),
+                            style={"justify-content": "flex-start", "text-transform": "none"}
+                        )
+                    solara.Markdown("The Copilot recommends the next step based on outstanding quality issues.")
+
                 if df is not None:
                     with solara.Card():
-                        solara.Markdown("## 2. Source profile")
-                        with solara.Row(style={"gap": "8px", "flex-wrap": "wrap"}):
-                            for label, value in [("Rows", f"{len(df):,}"), ("Columns", str(len(df.columns))),
-                                                 ("Missing cells", f"{int(df.isna().sum().sum()):,}"),
-                                                 ("Duplicate column names", str(int(df.columns.duplicated().sum())))]:
-                                with solara.Card():
-                                    solara.Markdown(f"**{label}**")
-                                    solara.Markdown(f"### {value}")
-                        solara.DataFrame(_profile(df))
-                        with solara.Details("Preview source rows", expand=False):
-                            solara.DataFrame(df.head(20))
+                        solara.Markdown("### 3. Source profile")
+                        with solara.Row(style={"gap": "6px", "flex-wrap": "wrap"}):
+                            solara.Info(f"{len(df):,} rows")
+                            solara.Info(f"{len(df.columns)} fields")
+                        solara.Markdown(f"**Missing cells:** {missing_cells:,}  \n**Duplicate rows:** {duplicate_rows:,}")
+                        with solara.Details("Field-level profile", expand=False):
+                            solara.DataFrame(_profile(df))
+                        with solara.Details("Preview source records", expand=False):
+                            solara.DataFrame(df.head(12))
+
+                if not suggestions.empty:
                     with solara.Card():
-                        solara.Markdown("## 3. Map source fields")
-                        solara.Markdown("Suggestions are based on field names and sample values. Confirm meaning, units, geography and time period before applying mappings.")
-                        solara.Button("Suggest field mappings", icon_name="mdi-graph", on_click=map_fields, color="primary")
-                        if not suggestions.empty:
-                            solara.DataFrame(suggestions)
-                    if output is not None:
-                        with solara.Card():
-                            solara.Markdown("## 4. Review & harmonise")
-                            solara.Markdown("Original columns are retained. Proposed values are added in new columns; uncertain values are flagged.")
-                            solara.DataFrame(output.head(100))
-                            solara.Markdown(f"**Audit entries:** {len(audit)} · **Review flags:** {len(flags)}")
-                            if not audit.empty:
-                                solara.Markdown("### Transformation audit")
-                                solara.DataFrame(audit)
-                            if not flags.empty:
-                                solara.Markdown("### Needs human review")
-                                solara.DataFrame(flags)
-                            else:
-                                solara.Success("No values flagged by these rules. This does not guarantee semantic correctness.")
-                            solara.FileDownload(data=output.to_csv(index=False), filename="tcdse_harmonised_preview.csv", mime_type="text/csv")
+                        solara.Markdown("### Field mapping suggestions")
+                        solara.DataFrame(suggestions)
+
                 if package_df is not None:
                     with solara.Card():
-                        solara.Markdown("## ArcGIS package inspection")
+                        solara.Markdown("### Package inventory")
                         solara.Info(package_note)
-                        solara.DataFrame(package_df)
-                        solara.Markdown("Container inventory only: this does not confirm that GIS layers were extracted, geometries validated or attributes harmonised.")
-                if df is None and package_df is None:
-                    with solara.Card():
-                        solara.Markdown("## Your workflow")
-                        solara.Markdown("1. Upload data.\\n2. Review the profile.\\n3. Generate mapping suggestions.\\n4. Apply conservative rules.\\n5. Review flags and export.")
-            with solara.Column(gap="12px"):
+                        solara.DataFrame(package_df.head(30))
+
+            # CENTRE: conversational workspace is the dominant surface
+            with solara.Column(gap="10px", style={"flex": "3 1 560px", "min-width": "320px"}):
                 SpatialCopilot(filename=filename, dataframe=df, suggestions=suggestions, flags=flags)
-                with solara.Card():
-                    solara.Markdown("### Evidence-constrained safeguards")
-                    solara.Markdown("- Preserve original values.\\n- Never fill missing observations automatically.\\n- Flag ambiguous units and invalid values.\\n- Record transformation rules.\\n- Require human review where meaning is uncertain.")
+
                 if df is not None:
                     with solara.Card():
-                        solara.Markdown("### Recommended action")
-                        solara.Markdown("Generate field mappings, review the suggestions, then run the conservative rule pass.")
-                        solara.Button("Apply safe rules & show review flags", icon_name="mdi-check-decagram", on_click=run_rules, color="primary", block=True)
+                        solara.Markdown("### Data preparation tools")
+                        solara.Markdown("These deterministic operations remain available alongside the Copilot. Review their outputs before using them downstream.")
+                        with solara.Row(style={"gap": "8px", "flex-wrap": "wrap"}):
+                            solara.Button("Suggest field mappings", icon_name="mdi-graph", on_click=map_fields, outlined=True)
+                            solara.Button("Run safe rule preview", icon_name="mdi-check-decagram", on_click=run_rules, color="primary")
+                        if output is not None:
+                            solara.Markdown(f"**Preview generated:** {len(audit)} audit entries · {len(flags)} review flags")
+                            with solara.Details("Transformation preview", expand=True):
+                                solara.DataFrame(output.head(100))
+                            if not audit.empty:
+                                with solara.Details("Transformation audit", expand=False):
+                                    solara.DataFrame(audit)
+                            if not flags.empty:
+                                with solara.Details("Items requiring review", expand=True):
+                                    solara.DataFrame(flags)
+                            else:
+                                solara.Success("No values were flagged by the current conservative rules. This is not a complete Gold validation.")
+                            solara.FileDownload(data=output.to_csv(index=False), filename="tcdse_harmonised_preview.csv", mime_type="text/csv")
+
+            # RIGHT: quality signals, blockers and governance
+            with solara.Column(gap="10px", style={"flex": "1 1 245px", "min-width": "235px", "max-width": "310px"}):
                 with solara.Card():
-                    solara.Markdown("### Implementation roadmap")
-                    solara.Markdown("**Next:** SQLite table discovery and full ArcGIS layer extraction.\\n\\n**After validation:** Access .mdb and read-only SQL connections.\\n\\n**Assistant:** this panel currently gives local, transparent guidance; a live AI endpoint is a separate integration.")
+                    solara.Markdown("### Data intelligence")
+                    if df is None and package_df is None:
+                        solara.Muted("Upload a dataset to activate quality indicators.")
+                    else:
+                        solara.Markdown("**Current workspace**")
+                        solara.Markdown(f"Dataset: {dataset_label}")
+                        if df is not None:
+                            solara.Markdown(f"**Records:** {len(df):,}  \n**Fields:** {len(df.columns)}  \n**Missing cells:** {missing_cells:,}")
+                            solara.Markdown(f"**Review flags:** {len(flags):,}  \n**Duplicate rows:** {duplicate_rows:,}")
+                        else:
+                            solara.Markdown(f"**Package entries:** {len(package_df):,}")
+                        if len(flags) or duplicate_rows:
+                            solara.Warning("Quality issues require investigation.")
+                        else:
+                            solara.Info("Initial profile available; full spatial validation is still required.")
+
+                with solara.Card():
+                    solara.Markdown("### Gold readiness")
+                    solara.Markdown("**Not yet certified**")
+                    solara.Markdown("Gold readiness requires verified CRS, valid geometries, approved schema, expected spatial coverage, provenance and successful validation.")
+                    solara.Warning("A profile or clean-looking preview is not a Gold certification.")
+
+                with solara.Card():
+                    solara.Markdown("### Recommended next actions")
+                    if df is None:
+                        solara.Markdown("1. Upload a spatial dataset.\n2. Ask the Copilot to inspect it.")
+                    elif output is None:
+                        solara.Markdown("1. Ask the Copilot to profile spatial fields.\n2. Investigate coordinate anomalies.\n3. Review suggested mappings.")
+                    elif len(flags):
+                        solara.Markdown(f"**{len(flags)} items** need human review before promotion.")
+                    else:
+                        solara.Markdown("Review the preview, validate spatial properties and retain the transformation audit.")
+
+                with solara.Card():
+                    solara.Markdown("### Governance & safeguards")
+                    solara.Markdown("- Bronze source remains unchanged.\n- No CRS is inferred from coordinate magnitude alone.\n- No silent geometry repair or reprojection.\n- Corrections require review and an audit trail.\n- Gold promotion requires explicit validation.")
+
