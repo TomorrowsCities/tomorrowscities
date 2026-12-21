@@ -9,6 +9,7 @@ import pandas as pd
 import solara
 
 from ..components.file_drop import FileDrop
+from .harmonisation_copilot import copilot_reply, profile_spatial_dataset, inspect_spatial_quality, get_gold_spatial_contract
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_ROWS = 100_000
@@ -209,6 +210,106 @@ def AssistantPanel(filename, dataframe, suggestions, flags):
 
 
 @solara.component
+def SpatialCopilot(filename, dataframe, suggestions, flags):
+    messages, set_messages = solara.use_state([])
+    prompt, set_prompt = solara.use_state("")
+    status, set_status = solara.use_state("")
+
+    def send(text=None):
+        question = (text if text is not None else prompt).strip()
+        if not question:
+            return
+        updated = messages + [{"role": "user", "content": question}]
+        set_messages(updated)
+        set_prompt("")
+        set_status("Thinking…")
+        try:
+            answer, tool_results = copilot_reply(
+                question, messages, dataframe, filename, suggestions, flags
+            )
+            if tool_results:
+                summary = "\n\n**Workspace checks performed:**\n" + "\n".join(
+                    f"- `{item['tool']}`: completed" for item in tool_results
+                )
+                answer += summary
+            set_messages(updated + [{"role": "assistant", "content": answer}])
+            set_status("")
+        except Exception as exc:
+            set_messages(updated + [{
+                "role": "assistant",
+                "content": (
+                    "I couldn't reach the Azure AI service for this turn. "
+                    "Your uploaded data has not been changed.\n\n"
+                    f"**Details:** {exc}"
+                ),
+            }])
+            set_status("AI service unavailable")
+
+    with solara.Card():
+        solara.Markdown("### 🤖 TCDSE Spatial Data Copilot")
+        solara.Markdown(
+            "I will guide this dataset towards a validated Gold state. "
+            "I can inspect the current workspace, explain spatial quality issues "
+            "and recommend the next safe action. I will not modify source data."
+        )
+        if dataframe is None:
+            solara.Info("Upload a spatial dataset or a table containing coordinate columns to begin.")
+        else:
+            profile = profile_spatial_dataset(dataframe)
+            solara.Markdown(
+                f"**Workspace:** {filename}  \n"
+                f"**Records:** {profile['rows']:,} · "
+                f"**Fields:** {profile['columns_count']} · "
+                f"**Missing cells:** {profile['missing_cells']:,}"
+            )
+        with solara.Column(gap="8px", style={"max-height": "420px", "overflow-y": "auto"}):
+            if not messages:
+                solara.Markdown(
+                    "**Start with one of these tasks:**\n"
+                    "- Profile this dataset and identify spatial fields.\n"
+                    "- Check coordinate quality and possible anomalies.\n"
+                    "- Explain the Gold spatial data requirements.\n"
+                    "- Recommend the next harmonisation step."
+                )
+            for item in messages:
+                label = "You" if item["role"] == "user" else "Copilot"
+                with solara.Card():
+                    solara.Markdown(f"**{label}**\n\n{item['content']}")
+        if status:
+            solara.Info(status)
+        solara.InputText(
+            label="Ask the TCDSE Copilot",
+            value=prompt,
+            on_value=set_prompt,
+        )
+        with solara.Row(style={"gap": "8px", "flex-wrap": "wrap"}):
+            solara.Button(
+                "Send message", icon_name="mdi-send", color="primary",
+                on_click=send, disabled=not bool(prompt.strip())
+            )
+            solara.Button(
+                "Inspect spatial quality", icon_name="mdi-crosshairs-gps",
+                outlined=True, on_click=lambda: send(
+                    "Inspect the spatial quality of the current dataset. Report coordinate fields, ranges, missing or invalid coordinate pairs, and limitations."
+                ), disabled=dataframe is None
+            )
+            solara.Button(
+                "Gold requirements", icon_name="mdi-shield-check",
+                outlined=True, on_click=lambda: send(
+                    "Explain the provisional TCDSE Gold spatial data contract and assess what we can currently verify."
+                )
+            )
+            solara.Button(
+                "Clear chat", icon_name="mdi-delete-outline", text=True,
+                on_click=lambda: (set_messages([]), set_status(""))
+            )
+        solara.Markdown(
+            "> **Safety:** analysis is read-only. CRS is never inferred from coordinate magnitudes alone. "
+            "Reprojection, geometry repair and promotion to Gold require separate validated operations."
+        )
+
+
+@solara.component
 def Page():
     filename, set_filename = solara.use_state("")
     df, set_df = solara.use_state(None)
@@ -324,7 +425,7 @@ def Page():
                         solara.Markdown("## Your workflow")
                         solara.Markdown("1. Upload data.\\n2. Review the profile.\\n3. Generate mapping suggestions.\\n4. Apply conservative rules.\\n5. Review flags and export.")
             with solara.Column(gap="12px"):
-                AssistantPanel(filename=filename, dataframe=df, suggestions=suggestions, flags=flags)
+                SpatialCopilot(filename=filename, dataframe=df, suggestions=suggestions, flags=flags)
                 with solara.Card():
                     solara.Markdown("### Evidence-constrained safeguards")
                     solara.Markdown("- Preserve original values.\\n- Never fill missing observations automatically.\\n- Flag ambiguous units and invalid values.\\n- Record transformation rules.\\n- Require human review where meaning is uncertain.")
