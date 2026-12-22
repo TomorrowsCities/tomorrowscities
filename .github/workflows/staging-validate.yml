@@ -39,20 +39,19 @@ jobs:
           python -m py_compile tomorrowcities/pages/harmonisation.py
           python -m py_compile tomorrowcities/pages/harmonisation_copilot.py
 
-      - name: Import harmonisation route
-        env:
-          SOLARA_TELEMETRY_MIXPANEL_ENABLE: "false"
-        run: |
-          python - <<'PY'
-          import importlib
-          module = importlib.import_module("tomorrowcities.pages.harmonisation")
-          assert callable(getattr(module, "Page", None)), "Solara route module does not expose a callable Page component"
-          print("Harmonisation route module imports and exposes Page successfully.")
-          PY
-
       - name: Build Docker image without publishing
         uses: docker/build-push-action@v6
         with:
           context: .
           push: false
+          load: true
           tags: tcdse:staging-validation
+
+      - name: Import harmonisation route in production image
+        env:
+          SOLARA_TELEMETRY_MIXPANEL_ENABLE: "false"
+        run: |
+          docker run --rm \
+            -e SOLARA_TELEMETRY_MIXPANEL_ENABLE=false \
+            tcdse:staging-validation \
+            python -c "import importlib; m=importlib.import_module('tomorrowcities.pages.harmonisation'); assert callable(m.Page); print('Harmonisation module imports in the production image.')"
