@@ -10,6 +10,7 @@ on:
       - "pyproject.toml"
       - "requirements.txt"
       - ".github/workflows/staging-build-push.yml"
+      - ".github/workflows/staging-validate.yml"
   workflow_dispatch:
 
 permissions:
@@ -45,7 +46,17 @@ jobs:
         with:
           context: .
           push: false
+          load: true
           tags: tcdse:staging-validation
+
+      - name: Verify harmonisation module inside production image
+        env:
+          SOLARA_TELEMETRY_MIXPANEL_ENABLE: "false"
+        run: |
+          docker run --rm \
+            -e SOLARA_TELEMETRY_MIXPANEL_ENABLE=false \
+            tcdse:staging-validation \
+            python -c "import importlib; m=importlib.import_module('tomorrowcities.pages.harmonisation'); assert callable(m.Page); print('Harmonisation module imports in the production image.')"
 
   publish:
     needs: validate
