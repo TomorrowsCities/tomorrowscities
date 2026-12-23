@@ -395,7 +395,7 @@ def Page():
                     elif package_df is not None:
                         solara.Markdown(f"{len(package_df):,} package entries")
                     else:
-                        solara.Muted("No dataset loaded yet.")
+                        solara.Text("No dataset loaded yet.")
                     solara.Markdown("Supported tabular formats: CSV, TSV, TXT, XLSX, JSON, JSONL and GeoJSON. Upload limit: 25 MB.")
                     solara.Markdown("GIS geodatabase and ArcGIS package extraction are separate pending adapters.")
 
@@ -465,7 +465,7 @@ def Page():
                 with solara.Card():
                     solara.Markdown("### Data intelligence")
                     if df is None and package_df is None:
-                        solara.Muted("Upload a dataset to activate quality indicators.")
+                        solara.Text("Upload a dataset to activate quality indicators.")
                     else:
                         solara.Markdown("**Current workspace**")
                         solara.Markdown(f"Dataset: {dataset_label}")
