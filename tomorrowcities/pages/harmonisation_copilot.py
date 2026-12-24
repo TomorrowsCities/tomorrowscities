@@ -186,6 +186,7 @@ def get_gold_spatial_contract():
 
 
 def _azure_chat(messages, timeout=45):
+    """Call either Foundry OpenAI v1 Chat Completions or legacy Azure OpenAI."""
     endpoint = os.getenv("AZURE_OPENAI_ENDPOINT", "").strip().rstrip("/")
     api_key = os.getenv("AZURE_OPENAI_API_KEY", "").strip()
     deployment = os.getenv("AZURE_OPENAI_DEPLOYMENT", "").strip()
@@ -195,14 +196,34 @@ def _azure_chat(messages, timeout=45):
             "Azure OpenAI is not configured. Set AZURE_OPENAI_ENDPOINT, "
             "AZURE_OPENAI_API_KEY and AZURE_OPENAI_DEPLOYMENT in the app environment."
         )
-    url = f"{endpoint}/openai/deployments/{deployment}/chat/completions?api-version={api_version}"
-    payload = {
-        "messages": messages,
-        "tools": TOOLS,
-        "tool_choice": "auto",
-        "temperature": 0.2,
-        "max_tokens": 1200,
-    }
+
+    # Microsoft Foundry resource endpoints use the OpenAI-compatible v1 route.
+    # Accept either the base URL (.../openai/v1) or the full Responses URL
+    # (.../openai/v1/responses), but use Chat Completions because this Copilot
+    # currently uses the Chat Completions function-tool schema.
+    if endpoint.endswith("/openai/v1/responses"):
+        endpoint = endpoint[:-len("/responses")]
+    if endpoint.endswith("/openai/v1"):
+        url = endpoint + "/chat/completions"
+        payload = {
+            "model": deployment,
+            "messages": messages,
+            "tools": TOOLS,
+            "tool_choice": "auto",
+            "temperature": 0.2,
+            "max_tokens": 1200,
+        }
+    else:
+        # Backward-compatible Azure OpenAI deployment-based endpoint.
+        url = f"{endpoint}/openai/deployments/{deployment}/chat/completions?api-version={api_version}"
+        payload = {
+            "messages": messages,
+            "tools": TOOLS,
+            "tool_choice": "auto",
+            "temperature": 0.2,
+            "max_tokens": 1200,
+        }
+
     request = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -217,7 +238,6 @@ def _azure_chat(messages, timeout=45):
         raise RuntimeError(f"Azure OpenAI request failed ({exc.code}): {detail}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Could not reach Azure OpenAI: {exc.reason}") from exc
-
 
 def _local_copilot_reply(user_message, dataframe, filename, suggestions=None, flags=None):
     """Answer common workspace questions using deterministic local checks only."""
