@@ -219,8 +219,121 @@ def _azure_chat(messages, timeout=45):
         raise RuntimeError(f"Could not reach Azure OpenAI: {exc.reason}") from exc
 
 
+def _local_copilot_reply(user_message, dataframe, filename, suggestions=None, flags=None):
+    """Answer common workspace questions using deterministic local checks only."""
+    question = str(user_message or "").strip()
+    text = question.lower()
+    if dataframe is None:
+        return (
+            "I’m running in local mode. Upload a CSV, TSV, Excel, JSON or GeoJSON dataset first. "
+            "I can then profile its fields, inspect supported spatial coordinates, explain "
+            "the provisional Gold requirements and recommend a safe next step. No source file is changed."
+        ), []
+
+    profile = profile_spatial_dataset(dataframe)
+    mapping_count = len(suggestions) if suggestions is not None else 0
+    flag_count = len(flags) if flags is not None else 0
+    asks_gold = any(term in text for term in ("gold", "acceptance", "contract", "ready", "readiness", "promotion"))
+    asks_quality = any(term in text for term in ("spatial", "coordinate", "geometry", "geojson", "anomal", "quality", "crs", "location"))
+    asks_profile = any(term in text for term in ("profile", "summary", "dataset", "columns", "fields", "missing", "duplicate", "records", "rows"))
+    asks_next = any(term in text for term in ("next", "recommend", "suggest", "what should", "where do i", "how do i proceed"))
+
+    if asks_gold:
+        contract = get_gold_spatial_contract()
+        lines = [
+            "**Gold spatial data requirements (contract " + contract["contract_version"] + ")**",
+            "",
+            "The current contract is provisional and must be confirmed for each TCDSE layer and study area.",
+        ]
+        lines.extend("- " + item for item in contract["requirements"])
+        lines.extend(["", "**Safety rules**"])
+        lines.extend("- " + item for item in contract["spatial_safety"])
+        lines.extend([
+            "",
+            "**Current assessment:** this workspace can profile tabular data and perform preliminary coordinate/GeoJSON checks. "
+            "It cannot yet certify CRS, topology, authoritative boundary coverage or a Gold dataset."
+        ])
+        return "\n".join(lines), [{"tool": "get_gold_spatial_contract", "result": contract}]
+
+    if asks_quality:
+        result = inspect_spatial_quality(dataframe)
+        lines = ["**Spatial quality inspection**"]
+        if result.get("coordinate_pair"):
+            lines.append("- Coordinate fields detected: " + " and ".join(result["coordinate_pair"]) + ".")
+            for finding in result.get("findings", []):
+                if finding["check"] == "coordinate completeness":
+                    lines.append(
+                        "- Coordinate completeness: **" + str(finding["invalid_or_missing_pairs"]) +
+                        " of " + str(profile["rows"]) + " records** have a missing or non-numeric coordinate value."
+                    )
+                elif finding["check"] == "coordinate magnitude":
+                    bounds = result.get("coordinate_bounds", {})
+                    lines.append(
+                        "- Coordinate bounds: X " + str(bounds.get("x_min")) + " to " + str(bounds.get("x_max")) +
+                        "; Y " + str(bounds.get("y_min")) + " to " + str(bounds.get("y_max")) + "."
+                    )
+                    lines.append("- Range interpretation: " + finding["interpretation"])
+        else:
+            lines.append("- No supported coordinate pair was identified from the recognised field names.")
+        geometry = result.get("geojson_geometry_sample")
+        if geometry is not None:
+            lines.append(
+                "- GeoJSON sample: " + str(geometry["sampled_non_null_records"]) + " non-null records inspected; " +
+                str(geometry["empty_geometries"]) + " empty and " +
+                str(geometry["malformed_geometry_records"]) + " malformed geometry records."
+            )
+            if geometry.get("geometry_types"):
+                lines.append("- Geometry types: " + ", ".join(
+                    str(kind) + " (" + str(count) + ")" for kind, count in geometry["geometry_types"].items()
+                ) + ".")
+        lines.extend(["", "**Limitations**"])
+        lines.extend("- " + item for item in result.get("limitations", []))
+        lines.extend([
+            "",
+            "**Recommended action:** verify the source CRS from dataset documentation or authoritative metadata, "
+            "then compare coordinates with the intended study-area boundary. Do not assign or reproject a CRS based on ranges alone."
+        ])
+        return "\n".join(lines), [{"tool": "inspect_spatial_quality", "result": result}]
+
+    if asks_profile or asks_next:
+        lines = [
+            "**Dataset profile: " + str(filename or "uploaded dataset") + "**",
+            "- Records: **" + format(profile["rows"], ",") + "**",
+            "- Fields: **" + str(profile["columns_count"]) + "** (" + ", ".join(profile["columns"]) + ")",
+            "- Missing cells: **" + format(profile["missing_cells"], ",") + "**",
+            "- Exact duplicate rows: **" + format(profile["duplicate_rows"], ",") + "**",
+            "- Likely spatial fields: " + (", ".join(profile["coordinate_column_candidates"]) or "none identified by the current name-based scan"),
+            "- Geometry fields: " + (", ".join(profile["geometry_columns"]) or "none identified"),
+            "- Mapping suggestions currently available: **" + str(mapping_count) + "**",
+            "- Current transformation review flags: **" + str(flag_count) + "**",
+            "",
+            "**Recommended next steps:**",
+            "1. Review missing values and duplicate records; decide whether each is legitimate or needs correction.",
+            "2. Inspect coordinate completeness and ranges, then verify the CRS from authoritative metadata.",
+            "3. Review field mappings and confirm definitions, units and administrative levels.",
+            "4. Run the safe rule preview and inspect every proposed change and review flag.",
+            "",
+            "These are profiling findings and recommendations—not proof that the dataset is spatially valid or Gold-ready."
+        ]
+        return "\n".join(lines), [{"tool": "profile_spatial_dataset", "result": profile}]
+
+    return (
+        "I can help with this dataset using local, deterministic checks. Try asking me to:\n"
+        "- **Profile this dataset** — dimensions, columns, missing cells and duplicates.\n"
+        "- **Inspect spatial quality** — recognised coordinate pairs, missing/non-numeric coordinates and ranges.\n"
+        "- **Explain Gold requirements** — the provisional TCDSE acceptance contract and its safeguards.\n"
+        "- **Recommend the next step** — based on the current profile, mapping suggestions and review flags.\n\n"
+        "Local mode does not require Azure OpenAI. It does not modify your source data, infer a CRS, "
+        "repair geometries or certify Gold readiness."
+    ), []
+
+
 def copilot_reply(user_message, history, dataframe, filename, suggestions=None, flags=None):
-    """Return assistant text and any deterministic tool results for this turn."""
+    """Use local deterministic responses by default; Azure is opt-in."""
+    mode = os.getenv("TCDSE_COPILOT_MODE", "local").strip().lower()
+    if mode != "azure":
+        return _local_copilot_reply(user_message, dataframe, filename, suggestions, flags)
+
     profile = profile_spatial_dataset(dataframe)
     context = {
         "filename": filename or None,
@@ -251,10 +364,6 @@ def copilot_reply(user_message, history, dataframe, filename, suggestions=None, 
         }
         for call in tool_calls:
             name = call.get("function", {}).get("name")
-            try:
-                args = json.loads(call.get("function", {}).get("arguments") or "{}")
-            except json.JSONDecodeError:
-                args = {}
             result = handlers[name]() if name in handlers else {"error": "Unknown tool"}
             tool_results.append({"tool": name, "result": result})
             messages.append({
