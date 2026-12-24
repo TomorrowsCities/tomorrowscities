@@ -329,8 +329,8 @@ def _local_copilot_reply(user_message, dataframe, filename, suggestions=None, fl
 
 
 def copilot_reply(user_message, history, dataframe, filename, suggestions=None, flags=None):
-    """Use local deterministic responses by default; Azure is opt-in."""
-    mode = os.getenv("TCDSE_COPILOT_MODE", "local").strip().lower()
+    """Use Azure OpenAI for conversational responses; local mode is explicit opt-in."""
+    mode = os.getenv("TCDSE_COPILOT_MODE", "azure").strip().lower()
     if mode != "azure":
         return _local_copilot_reply(user_message, dataframe, filename, suggestions, flags)
 
