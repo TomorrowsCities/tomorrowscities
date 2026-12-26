@@ -29,7 +29,7 @@ google_client = OAuth2Session(config['google_client_id'],
                     scope=[config['google_scope']], 
                     redirect_uri=config['google_redirect_uri'])
 
-route_order = ["/", "engine","explore", "utilities", "docs", "account"] # "policies"
+route_order = ["/", "engine", "explore", "utilities", "docs", "harmonisation", "account"] # "policies"
 
 def store_in_session_storage(key, value):
     sesssion_id = solara.get_session_id()
@@ -51,7 +51,7 @@ def check_auth(route, children):
 
     # routes that are public or only for admin
     # the rest only requires login
-    public_paths = ["/", "docs", "engine", "explore", "utilities", "account"] # "policies"
+    public_paths = ["/", "docs", "harmonisation", "engine", "explore", "utilities", "account"] # "policies"
     admin_paths = [""]
 
     if route.path in public_paths:
@@ -282,6 +282,8 @@ def Layout(children=[]):
                                 name = "UTILITIES"
                             elif route_entry.path == "docs":
                                 name = "DOCUMENTATION"
+                            elif route_entry.path == "harmonisation":
+                                name = "DATA HARMONISATION"
                             elif route_entry.path == "account":
                                 if user.value is not None:
                                     name = f"👤 {user.value.username.upper()}"
@@ -356,6 +358,8 @@ def Layout(children=[]):
                                 name = "UTILITIES"
                             elif route_entry.path == "docs":
                                 name = "DOCUMENTATION"
+                            elif route_entry.path == "harmonisation":
+                                name = "DATA HARMONISATION"
                             elif route_entry.path == "account":
                                 if user.value is not None:
                                     name = f"👤 {user.value.username.upper()}"

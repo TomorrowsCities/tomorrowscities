@@ -44,7 +44,7 @@ path = "tomorrowcities/__init__.py"
 
 
 [project.urls]
-Home = "https://github.com/TomorrowsCities/tomorrowcities"
+Home = "https://github.com/tommy-hash/tcdse-azure"
 
 [tool.black]
 line-length = 160
